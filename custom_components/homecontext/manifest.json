@@ -1,0 +1,12 @@
+{
+  "domain": "homecontext",
+  "name": "HomeContext",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "websocket_api", "lovelace"],
+  "documentation": "https://github.com/your-username/ha-homecontext",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/your-username/ha-homecontext/issues",
+  "version": "1.0.0"
+}
