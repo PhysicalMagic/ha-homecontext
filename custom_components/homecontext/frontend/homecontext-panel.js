@@ -188,8 +188,12 @@ class HomeContextPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._activeTab = "studio"; // "studio" | "floorplan" | "manage"
+    this._activeTab = "start"; // "start" | "studio" | "floorplan" | "manage"
     this._wizardStep = 1; // 1 | 2 | 3 | 4
+    this._wizardDir = "fwd"; // "fwd" | "back"
+    this._manageStep = 1; // 1 | 2 | 3 | 4
+    this._manageDir = "fwd"; // "fwd" | "back"
+    this._savedDescSearch = "";
     this._relatedOpen = false;
     this._lastTabRect = null;
 
@@ -250,6 +254,8 @@ class HomeContextPanel extends HTMLElement {
     this._editorMode = "rooms"; // "rooms" | "draw" | "openings" | "devices" | "select" | "locked"
     this._fpOpeningKind = "door"; // "door" | "window"
     this._fpEditVerticesRoomId = null;
+    this._fpSelectedVertexIdx = null;
+    this._fpRoomPresetModalOpen = false;
     this._fpShowOverlayPanel = false;
     this._fpPanMode = false;
     this._fpAmbientLighting = true;
@@ -284,8 +290,10 @@ class HomeContextPanel extends HTMLElement {
     this._fpAiModalOpen = false;
     this._fpAiDescription = "";
     this._fpAiJsonInput = "";
-    this._fpAiApplyMode = "append";
+    this._fpAiApplyMode = "replace";
     this._fpAiCopied = false;
+    this._fpQuickPromptCopied = false;
+    this._fpShowPromptPreview = false;
     this._dragState = null;
   }
 
@@ -315,6 +323,11 @@ class HomeContextPanel extends HTMLElement {
     this._onWindowKeydown = (e) => {
       if (this._activeTab !== "floorplan") return;
       if (e.key === "Escape") {
+        if (this._fpRoomPresetModalOpen) {
+          this._fpRoomPresetModalOpen = false;
+          this._render();
+          return;
+        }
         if (this._fpAiModalOpen) {
           this._fpAiModalOpen = false;
           this._render();
@@ -323,6 +336,12 @@ class HomeContextPanel extends HTMLElement {
         if (this._fpViewMenuOpen || this._fpAddFloorOpen) {
           this._fpViewMenuOpen = false;
           this._fpAddFloorOpen = false;
+          this._render();
+          return;
+        }
+        if (this._fpEditVerticesRoomId) {
+          this._fpEditVerticesRoomId = null;
+          this._fpSelectedVertexIdx = null;
           this._render();
           return;
         }
@@ -345,6 +364,59 @@ class HomeContextPanel extends HTMLElement {
       const tag = composed?.tagName?.toLowerCase?.();
       if (tag === "input" || tag === "textarea" || tag === "select" || composed?.isContentEditable) {
         return;
+      }
+      if (
+        this._fpEditVerticesRoomId &&
+        this._fpSelectedVertexIdx !== null &&
+        ["Delete", "Backspace", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)
+      ) {
+        const floor = this._floorplans.find((f) => f.id === this._activeFloorId);
+        const room = floor?.rooms?.find((r) => r.id === this._fpEditVerticesRoomId);
+        if (room && !room.locked) {
+          const pts = this._getRoomPolyPoints(room);
+          const idx = this._fpSelectedVertexIdx;
+          if (idx >= 0 && idx < pts.length) {
+            e.preventDefault();
+            if (e.key === "Delete" || e.key === "Backspace") {
+              if (pts.length > 3) {
+                this._pushFpHistory();
+                pts.splice(idx, 1);
+                room.points = pts;
+                const bb = this._bboxFromPoints(pts);
+                room.x = bb.x;
+                room.y = bb.y;
+                room.width = bb.width;
+                room.height = bb.height;
+                this._fpSelectedVertexIdx = Math.min(idx, pts.length - 1);
+                this._markFpDirty();
+                this._outputDirty = false;
+                this._rebuildOutput();
+                this._render();
+              }
+              return;
+            }
+            const dims = this._getFloorDims(floor);
+            const stepPctX = ((e.shiftKey ? 0.5 : 0.1) / Math.max(1, dims.width_m)) * 100;
+            const stepPctY = ((e.shiftKey ? 0.5 : 0.1) / Math.max(1, dims.depth_m)) * 100;
+            const dx = e.key === "ArrowLeft" ? -stepPctX : e.key === "ArrowRight" ? stepPctX : 0;
+            const dy = e.key === "ArrowUp" ? -stepPctY : e.key === "ArrowDown" ? stepPctY : 0;
+            pts[idx] = {
+              x: this._roundTwo(this._clampCoord(pts[idx].x + dx, 0, 100)),
+              y: this._roundTwo(this._clampCoord(pts[idx].y + dy, 0, 100)),
+            };
+            room.points = pts;
+            const bb = this._bboxFromPoints(pts);
+            room.x = bb.x;
+            room.y = bb.y;
+            room.width = bb.width;
+            room.height = bb.height;
+            this._markFpDirty();
+            this._outputDirty = false;
+            this._rebuildOutput();
+            this._render();
+            return;
+          }
+        }
       }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
@@ -1959,16 +2031,188 @@ class HomeContextPanel extends HTMLElement {
     }, delayMs);
   }
 
-  _buildFloorplanLayoutPrompt(userDescription, floor) {
-    const cleanDesc =
-      (userDescription || "").trim() || "Woonkamer, keuken en hal op deze verdieping.";
+  _serializeFloorplanToMeters(floor) {
     const dims = this._getFloorDims(floor);
+    const wM = dims.width_m;
+    const dM = dims.depth_m;
+    const entNameMap = new Map();
+    for (const ent of this._entities || []) {
+      entNameMap.set(ent.entity_id, ent.name || ent.friendly_name || ent.entity_id);
+    }
+    const roomNameMap = new Map();
+    for (const rm of floor?.rooms || []) {
+      roomNameMap.set(rm.id, rm.area_name || "Kamer");
+    }
+
+    const rooms = (floor?.rooms || []).map((rm) => {
+      const base = {
+        id: rm.id,
+        name: rm.area_name || "Kamer",
+        area_id: rm.area_id ?? null,
+      };
+      if (rm.zone_name) base.zone_name = rm.zone_name;
+      if (Array.isArray(rm.points) && rm.points.length >= 3) {
+        base.points_m = rm.points.map((pt) => ({
+          x_m: this._roundTwo((pt.x / 100) * wM),
+          y_m: this._roundTwo((pt.y / 100) * dM),
+        }));
+      } else {
+        base.x_m = this._roundTwo((rm.x / 100) * wM);
+        base.y_m = this._roundTwo((rm.y / 100) * dM);
+        base.width_m = this._roundTwo((rm.width / 100) * wM);
+        base.depth_m = this._roundTwo((rm.height / 100) * dM);
+      }
+      if (rm.floor_texture && rm.floor_texture !== "none") {
+        base.floor_texture = rm.floor_texture;
+      }
+      if (rm.color) base.color = rm.color;
+      if (rm.locked) base.locked = true;
+      return base;
+    });
+
+    const openings = (floor?.openings || []).map((op) => {
+      const refSpan = op.orientation === "v" ? dM : wM;
+      const item = {
+        id: op.id,
+        kind: op.kind,
+        orientation: op.orientation,
+        x_m: this._roundTwo((op.x / 100) * wM),
+        y_m: this._roundTwo((op.y / 100) * dM),
+        width_m: this._roundTwo((op.width / 100) * refSpan),
+      };
+      if (op.label) item.label = op.label;
+      return item;
+    });
+
+    const devices = (floor?.devices || []).map((dev) => {
+      const item = {
+        entity_id: dev.entity_id,
+        x_m: this._roundTwo((dev.x / 100) * wM),
+        y_m: this._roundTwo((dev.y / 100) * dM),
+      };
+      const name = entNameMap.get(dev.entity_id);
+      if (name) item.name = name;
+      const roomName = dev.room_id ? roomNameMap.get(dev.room_id) : null;
+      if (roomName) item.room_name = roomName;
+      return item;
+    });
+
+    const payload = {
+      floor_name: floor?.name || "Verdieping",
+      floor_width_m: wM,
+      floor_depth_m: dM,
+      front_edge: floor?.front_edge || "bottom",
+      rooms,
+      openings,
+      devices,
+    };
+
+    if (Array.isArray(floor?.furniture) && floor.furniture.length > 0) {
+      payload.furniture = floor.furniture.map((f) => {
+        const item = {
+          id: f.id,
+          kind: f.kind,
+          x_m: this._roundTwo((f.x / 100) * wM),
+          y_m: this._roundTwo((f.y / 100) * dM),
+          width_m: this._roundTwo((f.width / 100) * wM),
+          depth_m: this._roundTwo((f.height / 100) * dM),
+        };
+        if (f.label) item.label = f.label;
+        if (f.rotation && f.rotation !== 0) item.rotation = f.rotation;
+        return item;
+      });
+    }
+
+    return payload;
+  }
+
+  _buildFloorplanLayoutPrompt(userDescription, floor) {
+    const dims = this._getFloorDims(floor);
+    const hasExisting =
+      (floor?.rooms || []).length > 0 ||
+      (floor?.openings || []).length > 0 ||
+      (floor?.devices || []).length > 0 ||
+      (floor?.furniture || []).length > 0;
     const areaLines =
       this._areas && this._areas.length > 0
         ? this._areas.map((a) => `- "${a.id}": "${a.name}"`).join("\n")
         : "- (geen vooraf bekende ruimtes)";
     const frontLabel = FRONT_EDGE_LABELS[floor?.front_edge || "bottom"] || "Onderkant = straatkant (Voor)";
-    return [
+    const placedIds = new Set((floor?.devices || []).map((d) => d.entity_id));
+    const allowedDomains = new Set([
+      "light",
+      "sensor",
+      "binary_sensor",
+      "switch",
+      "climate",
+      "cover",
+      "fan",
+      "media_player",
+    ]);
+    const unplaced = (this._entities || []).filter(
+      (e) => !placedIds.has(e.entity_id) && allowedDomains.has(e.domain)
+    );
+    const unplacedLines =
+      unplaced.length > 0
+        ? unplaced
+            .slice(0, 35)
+            .map(
+              (e) =>
+                `- "${e.entity_id}": ${e.name || e.friendly_name || e.entity_id}${e.area_name ? ` (${e.area_name})` : ""}`
+            )
+            .join("\n") +
+          (unplaced.length > 35 ? `\n- ... (+${unplaced.length - 35} overige apparaten)` : "")
+        : "";
+
+    if (hasExisting) {
+      const snapshot = this._serializeFloorplanToMeters(floor);
+      const cleanWish =
+        (userDescription || "").trim() ||
+        '[Schrijf hier welke aanpassingen je wilt doen, bijv. "Maak de keuken 1 meter breder, voeg een deur toe tussen hal en woonkamer en zet een eettafel in de woonkamer."]';
+      const lines = [
+        `Je bent een assistent voor onze HomeContext 2D-plattegrondeditor. Hieronder staat de VOLLEDIGE huidige situatie van verdieping "${floor?.name || "Verdieping"}" in meters.`,
+        "Pas deze plattegrond aan volgens het verzoek onderaan en geef de volledige bijgewerkte plattegrond terug als één geldig JSON-object dat ik direct kan importeren.",
+        "",
+        "Assenstelsel & regels (in METERS):",
+        "- Linksboven is (x_m: 0, y_m: 0); rechtsonder is (x_m: floor_width_m, y_m: floor_depth_m).",
+        `- Straatkant / voorkant ("front_edge"): "top" | "right" | "bottom" | "left" (nu: "${snapshot.front_edge}" — ${frontLabel}).`,
+        "- Laat aangrenzende kamers netjes op elkaar aansluiten zonder ongewenste overlap.",
+        '- Voor rechthoekige kamers: gebruik "x_m", "y_m", "width_m", "depth_m".',
+        '- Voor L-vormige, U-vormige of vrije vormen: gebruik "points_m": [{"x_m": ..., "y_m": ...}, ...] met de hoekpunten met de klok mee in meters (minimaal 3 punten).',
+        '- Behoud bestaande "id", "area_id", "zone_name", "color", "locked" en "floor_texture" ("wood" | "tile" | "carpet" | "grass") van kamers die je niet hoeft te verwijderen.',
+        '- Behoud alle bestaande kamers, "openings" (deuren/ramen), "devices" en optionele "furniture" die niet gewijzigd of verwijderd worden.',
+        '- Als je apparaten verplaatst of toevoegt in "devices", gebruik dan de exacte "entity_id" en coördinaten ("x_m", "y_m") in meters.',
+        '- Optionele deuren/ramen in "openings": {"id": "...", "kind": "door"|"window", "orientation": "h"|"v", "x_m": ..., "y_m": ..., "width_m": ..., "label": "..."}.',
+        '- Optioneel meubilair in "furniture": {"id": "...", "kind": "sofa"|"bed"|"table"|"desk"|"tv"|"kitchen"|"plant", "label": "...", "x_m": ..., "y_m": ..., "width_m": ..., "depth_m": ..., "rotation": 0|90|180|270}.',
+        "",
+        "Huidige plattegrond (volledige JSON-context in meters):",
+        "```json",
+        JSON.stringify(snapshot, null, 2),
+        "```",
+        "",
+        'Bekende Home Assistant ruimtes (koppel waar mogelijk via exact "area_id"):',
+        areaLines,
+      ];
+      if (unplacedLines) {
+        lines.push(
+          "",
+          'Nog niet geplaatste Home Assistant apparaten (optioneel te plaatsen via exact "entity_id"):',
+          unplacedLines
+        );
+      }
+      lines.push(
+        "",
+        "BELANGRIJK: Antwoord UITSLUITEND met één geldig JSON-blok (zonder extra uitleg ervoor of erna) in exact hetzelfde formaat als hierboven.",
+        "",
+        "Gewenste aanpassingen:",
+        cleanWish
+      );
+      return lines.join("\n");
+    }
+
+    const cleanDesc =
+      (userDescription || "").trim() || "Woonkamer, keuken en hal op deze verdieping.";
+    const lines = [
       `Zet onderstaande beschrijving van verdieping "${floor?.name || "Verdieping"}" om naar één geldig JSON-object voor onze 2D-plattegrondeditor.`,
       "",
       "Assenstelsel & maten (in METERS):",
@@ -1981,12 +2225,18 @@ class HomeContextPanel extends HTMLElement {
       "",
       'Bekende Home Assistant ruimtes (koppel waar mogelijk via exact "area_id"):',
       areaLines,
+    ];
+    if (unplacedLines) {
+      lines.push("", 'Bekende Home Assistant apparaten (optioneel in "devices"):', unplacedLines);
+    }
+    lines.push(
       "",
       "BELANGRIJK: Antwoord UITSLUITEND met geldig JSON zonder tekst buiten het JSON-blok, exact in dit formaat:",
       "```json",
       "{",
       `  "floor_width_m": ${dims.width_m},`,
       `  "floor_depth_m": ${dims.depth_m},`,
+      `  "front_edge": "${floor?.front_edge || "bottom"}",`,
       '  "rooms": [',
       '    { "name": "Woonkamer", "area_id": "woonkamer", "x_m": 0, "y_m": 0, "width_m": 6.0, "depth_m": 5.0, "floor_texture": "wood" },',
       '    { "name": "Keuken", "area_id": "keuken", "x_m": 6.0, "y_m": 0, "width_m": 4.0, "depth_m": 3.5, "floor_texture": "tile" }',
@@ -1998,8 +2248,9 @@ class HomeContextPanel extends HTMLElement {
       "```",
       "",
       "Beschrijving van de gebruiker:",
-      cleanDesc,
-    ].join("\n");
+      cleanDesc
+    );
+    return lines.join("\n");
   }
 
   _extractFirstJsonCandidate(rawText) {
@@ -2029,8 +2280,13 @@ class HomeContextPanel extends HTMLElement {
       error,
       floorWidthM: baseW,
       floorDepthM: baseD,
+      frontEdge: null,
       rooms: [],
       openings: [],
+      devices: [],
+      hasDevicesField: false,
+      furniture: [],
+      hasFurnitureField: false,
       matchedAreaCount: 0,
       previews: [],
     });
@@ -2065,6 +2321,9 @@ class HomeContextPanel extends HTMLElement {
       Number.isFinite(rawFloorW) && rawFloorW >= 2 ? this._clampFloorDim(rawFloorW) : baseW;
     const floorDepthM =
       Number.isFinite(rawFloorD) && rawFloorD >= 2 ? this._clampFloorDim(rawFloorD) : baseD;
+    const validFrontEdges = new Set(["top", "right", "bottom", "left"]);
+    const rawFrontEdge = String(rootObj?.front_edge ?? "").trim().toLowerCase();
+    const frontEdge = validFrontEdges.has(rawFrontEdge) ? rawFrontEdge : null;
 
     const areaById = new Map();
     const areaByName = new Map();
@@ -2074,8 +2333,11 @@ class HomeContextPanel extends HTMLElement {
     }
 
     const validTextures = new Set(["wood", "tile", "carpet", "grass"]);
+    const validFurniture = new Set(["sofa", "bed", "table", "desk", "tv", "kitchen", "plant"]);
+    const validRotations = new Set([0, 90, 180, 270]);
     const baseIdx = floor?.rooms?.length || 0;
     const ts = Date.now();
+    const seenRoomIds = new Set();
     const rooms = [];
     const previews = [];
     let matchedAreaCount = 0;
@@ -2099,12 +2361,13 @@ class HomeContextPanel extends HTMLElement {
       let points;
       if (rawPoints && rawPoints.length >= 3) {
         const converted = [];
+        const fromPointsM = Array.isArray(entry.points_m);
         for (const pt of rawPoints.slice(0, 24)) {
           if (!pt || typeof pt !== "object") continue;
           const pxM = Number(pt.x_m ?? pt.x);
           const pyM = Number(pt.y_m ?? pt.y);
           if (Number.isFinite(pxM) && Number.isFinite(pyM)) {
-            const isMeter = "x_m" in pt || pxM <= floorWidthM + 0.01;
+            const isMeter = fromPointsM || "x_m" in pt || "y_m" in pt || pxM <= floorWidthM + 0.01;
             converted.push({
               x: this._roundTwo(this._clampCoord(isMeter ? (pxM / floorWidthM) * 100 : pxM, 0, 100)),
               y: this._roundTwo(this._clampCoord(isMeter ? (pyM / floorDepthM) * 100 : pyM, 0, 100)),
@@ -2154,9 +2417,13 @@ class HomeContextPanel extends HTMLElement {
         };
       }
 
+      const rawId = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
+      const roomId = rawId && !seenRoomIds.has(rawId) ? rawId : `room_ai_${ts}_${idx}`;
+      seenRoomIds.add(roomId);
+
       const rawTex = String(entry.floor_texture ?? "").trim().toLowerCase();
       const room = {
-        id: `room_ai_${ts}_${idx}`,
+        id: roomId,
         area_id: matchedArea ? matchedArea.id : null,
         area_name: rawName || matchedArea?.name || `Kamer ${idx + 1}`,
         zone_name: entry.zone_name ? String(entry.zone_name).trim() : "",
@@ -2168,7 +2435,7 @@ class HomeContextPanel extends HTMLElement {
           typeof entry.color === "string" && /^#[0-9a-f]{3,8}$/i.test(entry.color.trim())
             ? entry.color.trim()
             : ROOM_COLORS[(baseIdx + idx) % ROOM_COLORS.length],
-        locked: false,
+        locked: Boolean(entry.locked),
       };
       if (points) room.points = points;
       if (validTextures.has(rawTex)) room.floor_texture = rawTex;
@@ -2186,6 +2453,7 @@ class HomeContextPanel extends HTMLElement {
       return errRes("Geen geldige kamers aangetroffen in het JSON-antwoord.");
     }
 
+    const seenOpeningIds = new Set();
     const openings = [];
     const rawOpenings = Array.isArray(rootObj?.openings) ? rootObj.openings : [];
     rawOpenings.slice(0, 60).forEach((op, idx) => {
@@ -2207,24 +2475,108 @@ class HomeContextPanel extends HTMLElement {
           ? this._clampCoord((owM / refSpan) * 100, 4, 40)
           : this._clampCoord(Number(op.width ?? 10), 4, 40);
       const containing = this._findRoomAtPoint(rooms, ox, oy);
-      openings.push({
-        id: `open_ai_${ts}_${idx}`,
+      const rawId = typeof op.id === "string" && op.id.trim() ? op.id.trim() : "";
+      const opId = rawId && !seenOpeningIds.has(rawId) ? rawId : `open_ai_${ts}_${idx}`;
+      seenOpeningIds.add(opId);
+      const opening = {
+        id: opId,
         kind,
         orientation,
-        x: ox,
-        y: oy,
-        width: ow,
+        x: this._roundTwo(ox),
+        y: this._roundTwo(oy),
+        width: this._roundTwo(ow),
         room_id: containing ? containing.id : null,
-      });
+      };
+      if (typeof op.label === "string" && op.label.trim()) opening.label = op.label.trim();
+      openings.push(opening);
     });
+
+    const hasDevicesField = Boolean(rootObj && Array.isArray(rootObj.devices));
+    const seenDeviceIds = new Set();
+    const devices = [];
+    if (hasDevicesField) {
+      rootObj.devices.slice(0, 120).forEach((dev) => {
+        if (!dev || typeof dev !== "object") return;
+        const entityId = typeof dev.entity_id === "string" ? dev.entity_id.trim() : "";
+        if (!entityId || seenDeviceIds.has(entityId)) return;
+        seenDeviceIds.add(entityId);
+        const dxM = Number(dev.x_m);
+        const dyM = Number(dev.y_m);
+        const xPct = Number.isFinite(dxM)
+          ? this._clampCoord((dxM / floorWidthM) * 100, 0, 100)
+          : this._clampCoord(Number(dev.x ?? 50), 0, 100);
+        const yPct = Number.isFinite(dyM)
+          ? this._clampCoord((dyM / floorDepthM) * 100, 0, 100)
+          : this._clampCoord(Number(dev.y ?? 50), 0, 100);
+        const containing = this._findRoomAtPoint(rooms, xPct, yPct);
+        devices.push({
+          entity_id: entityId,
+          x: this._roundTwo(xPct),
+          y: this._roundTwo(yPct),
+          room_id: containing ? containing.id : null,
+        });
+      });
+    }
+
+    const hasFurnitureField = Boolean(rootObj && Array.isArray(rootObj.furniture));
+    const seenFurnIds = new Set();
+    const furniture = [];
+    if (hasFurnitureField) {
+      rootObj.furniture.slice(0, 60).forEach((f, idx) => {
+        if (!f || typeof f !== "object") return;
+        const rawKind = String(f.kind ?? "table").trim().toLowerCase();
+        const kind = validFurniture.has(rawKind) ? rawKind : "table";
+        const fxM = Number(f.x_m);
+        const fyM = Number(f.y_m);
+        const fwM = Number(f.width_m);
+        const fdM = Number(f.depth_m ?? f.height_m);
+        const xPct = Number.isFinite(fxM)
+          ? this._clampCoord((fxM / floorWidthM) * 100, 0, 96)
+          : this._clampCoord(Number(f.x ?? 10), 0, 96);
+        const yPct = Number.isFinite(fyM)
+          ? this._clampCoord((fyM / floorDepthM) * 100, 0, 96)
+          : this._clampCoord(Number(f.y ?? 10), 0, 96);
+        const wPct =
+          Number.isFinite(fwM) && fwM > 0
+            ? this._clampCoord((fwM / floorWidthM) * 100, 2, 100 - xPct)
+            : this._clampCoord(Number(f.width ?? 12), 2, 100 - xPct);
+        const hPct =
+          Number.isFinite(fdM) && fdM > 0
+            ? this._clampCoord((fdM / floorDepthM) * 100, 2, 100 - yPct)
+            : this._clampCoord(Number(f.height ?? 10), 2, 100 - yPct);
+        const rawRot = Number(f.rotation ?? 0);
+        const rotation = validRotations.has(rawRot) ? rawRot : 0;
+        const rawId = typeof f.id === "string" && f.id.trim() ? f.id.trim() : "";
+        const fId = rawId && !seenFurnIds.has(rawId) ? rawId : `furn_ai_${ts}_${idx}`;
+        seenFurnIds.add(fId);
+        const containing = this._findRoomAtPoint(rooms, xPct + wPct / 2, yPct + hPct / 2);
+        const item = {
+          id: fId,
+          kind,
+          x: this._roundTwo(xPct),
+          y: this._roundTwo(yPct),
+          width: this._roundTwo(wPct),
+          height: this._roundTwo(hPct),
+          rotation,
+          room_id: containing ? containing.id : null,
+        };
+        if (typeof f.label === "string" && f.label.trim()) item.label = f.label.trim();
+        furniture.push(item);
+      });
+    }
 
     return {
       ok: true,
       error: null,
       floorWidthM,
       floorDepthM,
+      frontEdge,
       rooms,
       openings,
+      devices,
+      hasDevicesField,
+      furniture,
+      hasFurnitureField,
       matchedAreaCount,
       previews,
     };
@@ -2240,14 +2592,30 @@ class HomeContextPanel extends HTMLElement {
     const replace = this._fpAiApplyMode === "replace";
     floor.width_m = parsed.floorWidthM;
     floor.depth_m = parsed.floorDepthM;
+    if (parsed.frontEdge) floor.front_edge = parsed.frontEdge;
     floor.rooms = replace ? parsed.rooms : [...(floor.rooms || []), ...parsed.rooms];
     floor.openings = replace
       ? parsed.openings
       : [...(floor.openings || []), ...parsed.openings];
-    floor.devices = (floor.devices || []).map((dev) => {
+    let nextDevices = floor.devices || [];
+    if (parsed.hasDevicesField) {
+      if (replace) {
+        nextDevices = parsed.devices;
+      } else {
+        const byId = new Map(nextDevices.map((d) => [d.entity_id, d]));
+        for (const dev of parsed.devices) byId.set(dev.entity_id, dev);
+        nextDevices = Array.from(byId.values());
+      }
+    }
+    floor.devices = nextDevices.map((dev) => {
       const rm = this._findRoomAtPoint(floor.rooms, dev.x, dev.y);
       return { ...dev, room_id: rm ? rm.id : null };
     });
+    if (parsed.hasFurnitureField) {
+      floor.furniture = replace
+        ? parsed.furniture
+        : [...(floor.furniture || []), ...parsed.furniture];
+    }
 
     this._selectedRoomId = parsed.rooms[0]?.id || null;
     this._selectedDeviceId = null;
@@ -2259,7 +2627,7 @@ class HomeContextPanel extends HTMLElement {
     this._outputDirty = false;
     this._rebuildOutput();
     if (!this._fpFullscreen) {
-      this._statusMessage = `${parsed.rooms.length} kamer(s) aangemaakt${parsed.matchedAreaCount > 0 ? ` (${parsed.matchedAreaCount} HA-ruimte(s) gekoppeld)` : ""}.`;
+      this._statusMessage = `${parsed.rooms.length} kamer(s) geïmporteerd${parsed.matchedAreaCount > 0 ? ` (${parsed.matchedAreaCount} HA-ruimte(s) gekoppeld)` : ""}.`;
     }
     this._render();
   }
@@ -2343,7 +2711,7 @@ class HomeContextPanel extends HTMLElement {
     this._render();
   }
 
-  _addRoomToActiveFloor() {
+  _addRoomToActiveFloor(preset = "rect") {
     const floor = this._floorplans.find((f) => f.id === this._activeFloorId);
     if (!floor) return;
     const offset = (floor.rooms.length * 8) % 45;
@@ -2356,13 +2724,22 @@ class HomeContextPanel extends HTMLElement {
       zone_name: "",
       x: 10 + offset,
       y: 12 + offset,
-      width: 30,
+      width: 32,
       height: 30,
       color: ROOM_COLORS[floor.rooms.length % ROOM_COLORS.length],
       locked: false,
     };
+    const presetPts = this._buildRoomShapePreset(newRoom, preset);
+    if (presetPts) {
+      newRoom.points = presetPts;
+    }
     floor.rooms = [...floor.rooms, newRoom];
     this._selectedRoomId = roomId;
+    this._selectedDeviceId = null;
+    this._fpEditVerticesRoomId = null;
+    this._fpSelectedVertexIdx = null;
+    this._fpSidebarTab = "inspect";
+    this._fpRoomPresetModalOpen = false;
     this._editorMode = "rooms";
     this._markFpDirty();
     this._render();
@@ -2666,7 +3043,9 @@ class HomeContextPanel extends HTMLElement {
     ].join("\n");
 
     this._feedbackGenerating = false;
-    this._render();
+    this._manageDir = "fwd";
+    this._manageStep = 2;
+    this._runTransition(() => this._render());
   }
 
   _validateFeedbackJson() {
@@ -2742,10 +3121,12 @@ class HomeContextPanel extends HTMLElement {
       this._descriptions = res.descriptions || this._descriptions;
       this._feedbackJsonInput = "";
       this._feedbackParseResult = null;
-      this._statusMessage = `${res.saved_count} AI-beschrijving(en) opgeslagen in .storage.`;
+      this._statusMessage = `${res.saved_count} samenvatting(en) opgeslagen en direct zichtbaar in Context Studio.`;
       this._outputDirty = false;
       this._rebuildOutput();
-      this._render();
+      this._manageDir = "fwd";
+      this._manageStep = 4;
+      this._runTransition(() => this._render());
     } catch (err) {
       console.error("Failed saving descriptions:", err);
     }
@@ -2797,6 +3178,266 @@ class HomeContextPanel extends HTMLElement {
       .replace(/"/g, "&quot;");
   }
 
+  _renderStartView() {
+    const enrichable = this._entities.filter(
+      (e) => e.domain === "automation" || e.domain === "script" || e.domain === "scene"
+    );
+    const doneCount = enrichable.filter((e) => Boolean(this._descriptions[e.entity_id])).length;
+    const missingCount = Math.max(0, enrichable.length - doneCount);
+    const floorCount = (this._floorplans || []).length;
+    const roomCount = (this._floorplans || []).reduce(
+      (sum, f) => sum + ((f.rooms || []).length),
+      0
+    );
+    const mappedDevices = (this._floorplans || []).reduce(
+      (sum, f) => sum + ((f.devices || []).length),
+      0
+    );
+
+    const recAction =
+      missingCount > 0
+        ? { action: "manage:1", label: "Begin met uitleg toevoegen" }
+        : roomCount === 0
+          ? { action: "floorplan:1", label: "Begin met je plattegrond" }
+          : { action: "studio:none:1", label: "Bouw je eerste prompt" };
+
+    const steps = [
+      {
+        num: "01",
+        title: "Geef automations, scripts en scenes eerst korte uitleg",
+        desc: "Laat een AI eenmalig in gewoon Nederlands opschrijven wat elk onderdeel doet. Daarna snapt elke vervolgvraag het zonder steeds alle YAML te hoeven lezen.",
+        meta: missingCount > 0 ? `${missingCount} zonder uitleg` : "Alle items hebben uitleg",
+        btn: "Open Beheer",
+        action: "manage:1",
+      },
+      {
+        num: "02",
+        title: "Teken je kamers en plaats je apparaten",
+        desc: "Breng je verdiepingen, deuren en ramen in kaart en sleep lampen en sensoren op hun plek. Zo weet AI precies wat er naast de bank of bij het raam hangt.",
+        meta: `${roomCount} ${roomCount === 1 ? "kamer" : "kamers"} · ${mappedDevices} apparaten`,
+        btn: "Open Plattegrond",
+        action: "floorplan:1",
+      },
+      {
+        num: "03",
+        title: "Stel een schone prompt samen in Context Studio",
+        desc: "Kies je doel, vink alleen de relevante onderdelen aan en kopieer de kant-en-klare prompt — met privacy-maskering en zonder technische ruis.",
+        meta: this._selectedIds.size > 0 ? `${this._selectedIds.size} al gekozen` : "Klaar om te starten",
+        btn: "Open Context Studio",
+        action: "studio:none:1",
+      },
+    ];
+
+    const shortcuts = [
+      {
+        title: "Scène ontwerpen",
+        desc: "Maak een licht- of sfeerscène op basis van je lampen en kamers.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/></svg>`,
+        action: "studio:scene_builder:1",
+      },
+      {
+        title: "Probleem oplossen",
+        desc: "Stuur een automation met optionele fouttrace door naar een AI.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg>`,
+        action: "studio:debug_issue:1",
+      },
+      {
+        title: "Dashboard verbeteren",
+        desc: "Exporteer één tabblad of kaart en vraag om een strakkere indeling.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>`,
+        action: "studio:dashboard_card_edit:1",
+      },
+      {
+        title: "Plattegrond tekenen",
+        desc: "Maak verdiepingen, kamers, deuren en ramen of importeer via AI.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>`,
+        action: "floorplan:1",
+      },
+      {
+        title: "Apparaten plaatsen",
+        desc: "Zet je lampen en sensoren op hun echte plek in de plattegrond.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
+        action: "floorplan:3",
+      },
+      {
+        title: "Privacy & kaarten instellen",
+        desc: "Kies welke gegevens gemaskeerd worden en welke custom cards je gebruikt.",
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`,
+        action: "manage:4",
+      },
+    ];
+
+    const arrowSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>`;
+
+    return `
+      <section class="start-shell hc-wiz-enter-fwd">
+        <div class="start-hero">
+          <div class="start-hero-copy">
+            <p class="mg-summary-line">
+              <span>${doneCount}/${enrichable.length} uitleg klaar</span>
+              <span aria-hidden="true" style="margin:0 6px;opacity:0.5;">·</span>
+              <span>${floorCount} ${floorCount === 1 ? "verdieping" : "verdiepingen"}</span>
+              <span aria-hidden="true" style="margin:0 6px;opacity:0.5;">·</span>
+              <span>${mappedDevices} apparaten op kaart</span>
+            </p>
+            <h1 class="start-title">Haal meer uit AI voor je Home Assistant.</h1>
+            <p class="start-lead">
+              HomeContext helpt je in een paar klikken een schone, veilige prompt samenstellen voor ChatGPT, Claude of Gemini — zodat de AI je huis, kamers en automations echt begrijpt. Alles werkt zonder API-sleutel en blijft lokaal in Home Assistant.
+            </p>
+          </div>
+          <div class="start-hero-actions">
+            <button type="button" class="btn-primary start-cta" data-start-action="${recAction.action}">
+              <span>${recAction.label}</span>
+              ${arrowSvg}
+            </button>
+            <button type="button" class="start-text-link" data-start-action="studio:none:1">
+              Direct naar Context Studio
+            </button>
+          </div>
+        </div>
+
+        <div class="start-section">
+          <div class="start-section-head">
+            <h2 class="start-h2">Aanbevolen volgorde voor het beste resultaat</h2>
+            <p class="start-sub">Als je eerst de context van je huis op orde zet, worden alle prompts daarna korter en veel slimmer.</p>
+          </div>
+          <div class="start-order-list">
+            ${steps
+              .map(
+                (item) => `
+              <div class="start-order-row">
+                <div class="start-order-left">
+                  <span class="start-order-num">${item.num}</span>
+                  <div class="start-order-copy">
+                    <h3 class="start-order-title">${this._escapeHtml(item.title)}</h3>
+                    <p class="start-order-desc">${this._escapeHtml(item.desc)}</p>
+                  </div>
+                </div>
+                <div class="start-order-right">
+                  <span class="start-order-meta">${this._escapeHtml(item.meta)}</span>
+                  <button type="button" class="start-inline-link" data-start-action="${item.action}">
+                    <span>${this._escapeHtml(item.btn)}</span>
+                    ${arrowSvg}
+                  </button>
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="start-section-plain">
+          <div class="start-section-head">
+            <h2 class="start-h2">Wat kun je er allemaal mee?</h2>
+            <p class="start-sub">Spring direct naar het juiste onderdeel.</p>
+          </div>
+          <div class="start-shortcut-grid">
+            ${shortcuts
+              .map(
+                (sc) => `
+              <button type="button" class="start-shortcut-card" data-start-action="${sc.action}">
+                <span class="start-shortcut-icon" aria-hidden="true">${sc.icon}</span>
+                <div class="start-shortcut-copy">
+                  <div class="start-shortcut-top">
+                    <span class="start-shortcut-title">${this._escapeHtml(sc.title)}</span>
+                    <span class="start-shortcut-arrow">${arrowSvg}</span>
+                  </div>
+                  <p class="start-shortcut-desc">${this._escapeHtml(sc.desc)}</p>
+                </div>
+              </button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="start-tips">
+          <div class="start-tip">
+            <h3 class="start-tip-title">100% lokaal &amp; zonder kosten</h3>
+            <p class="start-tip-desc">Geen API-sleutel nodig. Alle beschrijvingen en plattegronden blijven in Home Assistant.</p>
+          </div>
+          <div class="start-tip">
+            <h3 class="start-tip-title">Veilig delen</h3>
+            <p class="start-tip-desc">Gevoelige waarden zoals tokens, IP-adressen en locaties worden standaard afgeschermd.</p>
+          </div>
+          <div class="start-tip">
+            <h3 class="start-tip-title">Kortere, betere antwoorden</h3>
+            <p class="start-tip-desc">Technische ruis wordt standaard verborgen zodat je prompt overzichtelijk blijft.</p>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  async _handleStartAction(actionStr) {
+    if (!actionStr) return;
+    const parts = actionStr.split(":");
+    const target = parts[0];
+    this._captureTabRect();
+
+    if (target === "manage") {
+      const nextStep = Math.min(4, Math.max(1, Number(parts[1]) || 1));
+      this._manageDir = "fwd";
+      this._runTransition(() => {
+        this._manageStep = nextStep;
+        this._activeTab = "manage";
+        this._render();
+      });
+      return;
+    }
+
+    if (target === "floorplan") {
+      const nextStep = Math.min(4, Math.max(1, Number(parts[1]) || 1));
+      this._runTransition(() => {
+        this._fpPanMode = false;
+        this._fpViewMenuOpen = false;
+        this._editorMode =
+          nextStep === 2 ? "openings" : nextStep === 3 ? "devices" : nextStep === 4 ? "select" : "rooms";
+        this._activeTab = "floorplan";
+        this._render();
+      });
+      return;
+    }
+
+    if (target === "studio") {
+      const presetId = parts[1] || "none";
+      const nextStep = Math.min(4, Math.max(1, Number(parts[2]) || 1));
+      const preset = PROMPT_PRESETS.find((p) => p.id === presetId);
+      if (preset) {
+        this._selectedPreset = preset.id;
+        preset.sources.forEach((s) => this._activeSources.add(s));
+        if (preset.id === "dashboard_card_edit") {
+          const opts = this._getDashboardViewOptions();
+          const activeKey = this._taskTemplate.dashboardViewKey || opts[0]?.key || "";
+          if (activeKey) {
+            this._taskTemplate.dashboardViewKey = activeKey;
+            this._selectedIds.add(activeKey);
+            await this._fetchYamlForMeta(activeKey, this._buildItemMetaFromKey(activeKey));
+          }
+          this._customQuestion = this._buildTemplateQuestion(preset.id);
+        } else if (preset.id === "debug_issue") {
+          await Promise.all(
+            Array.from(this._selectedIds)
+              .filter((k) => k.startsWith("automation."))
+              .map((k) => this._fetchTraceForEntity(k))
+          );
+          this._customQuestion = this._buildTemplateQuestion(preset.id);
+        } else if (preset.id === "scene_builder") {
+          this._customQuestion = this._buildTemplateQuestion(preset.id);
+        } else {
+          this._customQuestion = preset.prompt;
+        }
+        this._outputDirty = false;
+        this._rebuildOutput();
+      }
+      this._wizardDir = "fwd";
+      this._runTransition(() => {
+        this._wizardStep = nextStep;
+        this._activeTab = "studio";
+        this._render();
+      });
+    }
+  }
+
   _renderStudioView() {
     const activePreset =
       PROMPT_PRESETS.find((p) => p.id === this._selectedPreset) || PROMPT_PRESETS[0];
@@ -2805,6 +3446,7 @@ class HomeContextPanel extends HTMLElement {
     const tokenMeta = this._getTokenBudgetMeta(tokenEstimate);
     const activeSourceSections = SOURCE_CATEGORIES.filter((s) => this._activeSources.has(s.id));
     const step = this._wizardStep || 1;
+    const dirClass = this._wizardDir === "back" ? "hc-wiz-enter-back" : "hc-wiz-enter-fwd";
     const selCount = this._selectedIds.size;
 
     const wizardSteps = [
@@ -2817,7 +3459,7 @@ class HomeContextPanel extends HTMLElement {
       {
         num: 2,
         label: "Bronnen",
-        sub: `${this._activeSources.size} ${this._activeSources.size === 1 ? "bron" : "bronnen"}`,
+        sub: `${this._activeSources.size} actief`,
         done: step > 2 && this._activeSources.size > 0,
       },
       {
@@ -2829,7 +3471,7 @@ class HomeContextPanel extends HTMLElement {
       {
         num: 4,
         label: "Prompt",
-        sub: `${tokenMeta.label} · ~${tokenEstimate.toLocaleString()}`,
+        sub: this._copied ? "Gekopieerd" : tokenMeta.label,
         done: this._copied,
       },
     ];
@@ -2847,49 +3489,47 @@ class HomeContextPanel extends HTMLElement {
               </div>
             </div>
             <div class="dock-actions">
-              <button class="btn-secondary" id="dockClearBtn">Wis</button>
+              <button class="link-quiet" id="dockClearBtn">Wis</button>
               <button class="btn-secondary ${this._copied ? "btn-copied" : ""}" id="dockCopyBtn">${this._copied ? "✓ <span class=\"mobile-hide\">Gekopieerd</span>" : "Kopieer"}</button>
               <button class="btn-primary" id="dockPromptBtn"><span class="mobile-hide">Bekijk prompt</span><span class="mobile-show">Prompt</span> →</button>
             </div>
           </div>`
         : "";
 
-    let stepContent = "";
+    let bodyHtml = "";
 
     if (step === 1) {
-      stepContent = `
-        <section class="step-card hc-step-enter">
-          <div class="step-header">
-            <div>
-              <h2 class="step-title">Wat wil je doen?</h2>
-              <p class="step-sub">Kies een taak — HomeContext verzamelt automatisch de juiste gegevens voor een schone AI-prompt.</p>
-            </div>
+      bodyHtml = `
+        <div class="mg-step-body">
+          <div>
+            <h3 class="mg-heading">Wat wil je doen?</h3>
+            <p class="mg-sub">Kies een snelpad — de juiste categorieën en vraag worden direct klaargezet.</p>
           </div>
 
-          <div class="bar-grid preset-grid">
-            ${PROMPT_PRESETS.map((p, idx) => {
+          <div class="cs-preset-grid" role="group" aria-label="Prompt presets">
+            ${PROMPT_PRESETS.map((p) => {
               const isAct = this._selectedPreset === p.id;
               const col = this._presetAccentColor(p.id);
               return `
-                <button class="preset-tile hc-card-reveal ${isAct ? "active" : ""}" style="--hc-idx:${idx};" data-preset="${p.id}" aria-pressed="${isAct}">
-                  <span class="tile-icon" style="color:${col};border-color:${col}40;background:${col}14;">
+                <button type="button" class="cs-preset-card ${isAct ? "active" : ""}" data-preset="${p.id}" aria-pressed="${isAct}">
+                  <span class="cs-icon-box" style="color:${col};background:${col}18;">
                     ${this._presetIconSvg(p.id, 15)}
                   </span>
-                  <div class="preset-body">
-                    <div class="preset-head">
-                      <span class="bar-title">${this._escapeHtml(p.label)}</span>
+                  <span class="cs-preset-copy">
+                    <span class="cs-preset-head">
+                      <span class="cs-preset-title">${this._escapeHtml(p.label)}</span>
                       <span class="check-dot sm ${isAct ? "active hc-check-pop" : ""}" aria-hidden="true">${isAct ? "✓" : ""}</span>
-                    </div>
-                    <span class="bar-desc">${this._escapeHtml(p.summary)}</span>
-                  </div>
+                    </span>
+                    <span class="cs-preset-desc">${this._escapeHtml(p.summary)}</span>
+                  </span>
                 </button>`;
             }).join("")}
           </div>
 
           ${
             this._selectedPreset === "scene_builder"
-              ? `<div class="wizard-step template-box hc-step-enter">
-                  <strong style="font-size:13px;">Scène instellen</strong>
+              ? `<div class="mg-divider-top mg-sub-block hc-step-enter">
+                  <strong style="font-size:13.5px;">Scène instellen</strong>
                   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;">
                     <label class="field-lbl">Naam van de scène
                       <input type="text" id="tplSceneName" placeholder="Bijv. Filmavond of Zomeravond" value="${this._escapeHtml(this._taskTemplate.sceneName)}" />
@@ -2902,19 +3542,22 @@ class HomeContextPanel extends HTMLElement {
                     <span class="meta" style="width:100%;">Gewenste sfeer:</span>
                     ${SCENE_MOOD_OPTIONS.map(
                       (m) =>
-                        `<button class="chip-btn ${this._taskTemplate.sceneMood === m.id ? "active" : ""}" data-scene-mood="${m.id}">${this._escapeHtml(m.label)}</button>`
+                        `<button type="button" class="chip-btn ${this._taskTemplate.sceneMood === m.id ? "active" : ""}" data-scene-mood="${m.id}">${this._escapeHtml(m.label)}</button>`
                     ).join("")}
                   </div>
                 </div>`
               : this._selectedPreset === "debug_issue"
-                ? `<div class="wizard-step template-box hc-step-enter">
-                    <strong style="font-size:13px;">Probleem omschrijven</strong>
+                ? `<div class="mg-divider-top mg-sub-block hc-step-enter">
+                    <strong style="font-size:13.5px;">Probleem omschrijven</strong>
                     <label class="field-lbl">Wat gaat er mis?
                       <input type="text" id="tplDebugProblem" placeholder="Bijv. licht gaat niet uit na 3 minuten zonder beweging" value="${this._escapeHtml(this._taskTemplate.debugProblem)}" />
                     </label>
-                    <label class="toggle-check" style="font-size:12.5px;">
-                      <input type="checkbox" id="tplIncludeTrace" ${this._taskTemplate.includeTrace ? "checked" : ""} />
-                      Laatste trigger / foutmelding automatisch meesturen
+                    <label class="mg-switch-row" style="border-bottom:0;padding:6px 0;">
+                      <span class="mg-row-main">
+                        <span class="mg-row-name">Laatste trigger / foutmelding automatisch meesturen</span>
+                      </span>
+                      <input type="checkbox" class="mg-switch-input" id="tplIncludeTrace" ${this._taskTemplate.includeTrace ? "checked" : ""} />
+                      <span class="mg-switch-track" aria-hidden="true"><span class="mg-switch-thumb"></span></span>
                     </label>
                   </div>`
                 : this._selectedPreset === "dashboard_card_edit"
@@ -2923,10 +3566,10 @@ class HomeContextPanel extends HTMLElement {
                       const activeKey = this._taskTemplate.dashboardViewKey || viewOpts[0]?.key || "";
                       const cached = this._yamlCache.get(activeKey);
                       const secs = cached?.yaml ? this._extractDashboardSections(cached.yaml) : [];
-                      return `<div class="wizard-step template-box hc-step-enter">
+                      return `<div class="mg-divider-top mg-sub-block hc-step-enter">
                         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-                          <strong style="font-size:13px;">Dashboard-onderdeel kiezen</strong>
-                          <span class="meta" style="color:var(--hc-accent);">${this._getActiveDashboardSlice() ? "Alleen dit blok gaat mee (compact)" : "Hele view wordt meegestuurd"}</span>
+                          <strong style="font-size:13.5px;">Dashboard-onderdeel kiezen</strong>
+                          <span class="meta" style="color:var(--hc-accent);">${this._getActiveDashboardSlice() ? "Alleen dit blok gaat mee" : "Hele view wordt meegestuurd"}</span>
                         </div>
                         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;">
                           <label class="field-lbl">Dashboard view
@@ -2959,31 +3602,21 @@ class HomeContextPanel extends HTMLElement {
                   : ""
           }
 
-          <div class="field-divider">
-            <label class="field-lbl" for="questionInput">Eigen vraag of aanpassing (optioneel)</label>
-            <textarea id="questionInput" rows="2" placeholder="Laat leeg om uitsluitend schone context te exporteren...">${this._escapeHtml(this._customQuestion)}</textarea>
+          <div class="mg-divider-top">
+            <label class="field-lbl" for="questionInput">Eigen vraag of extra toelichting (optioneel)</label>
+            <textarea id="questionInput" class="mg-textarea" rows="2" placeholder="Laat leeg om uitsluitend schone context te exporteren...">${this._escapeHtml(this._customQuestion)}</textarea>
           </div>
-
-          <div class="step-footer">
-            <span class="meta">${this._escapeHtml(activePreset.tip)}</span>
-            <div class="footer-btns">
-              <button class="btn-secondary" data-wizard-step="3">Direct naar kiezen</button>
-              <button class="btn-primary" data-wizard-step="2">Verder naar bronnen →</button>
-            </div>
-          </div>
-        </section>`;
+        </div>`;
     } else if (step === 2) {
-      stepContent = `
-        <section class="step-card hc-step-enter">
-          <div class="step-header">
-            <div>
-              <h2 class="step-title">Welke onderdelen heb je nodig?</h2>
-              <p class="step-sub">Zet één of meerdere blokken aan — zo blijft je keuzelijst heerlijk overzichtelijk.</p>
-            </div>
+      bodyHtml = `
+        <div class="mg-step-body">
+          <div>
+            <h3 class="mg-heading">Welke onderdelen heb je nodig?</h3>
+            <p class="mg-sub">Zet alleen aan wat relevant is — zo blijft je keuzelijst kort en overzichtelijk.</p>
           </div>
 
-          <div class="bar-grid preset-grid">
-            ${SOURCE_CATEGORIES.map((cat, idx) => {
+          <div class="mg-rows mg-border-y" role="group" aria-label="Context categorieën">
+            ${SOURCE_CATEGORIES.map((cat) => {
               const isAct = this._activeSources.has(cat.id);
               const count = this._getItemsForSource(cat.id).length;
               const iconCat = this._sourceIconCategory(cat.id);
@@ -2998,75 +3631,85 @@ class HomeContextPanel extends HTMLElement {
                         ? "#ec4899"
                         : "#0ea5e9";
               return `
-                <button class="preset-tile hc-card-reveal ${isAct ? "active" : ""}" style="--hc-idx:${idx};" data-source="${cat.id}" aria-pressed="${isAct}">
-                  <span class="tile-icon" style="color:${col};border-color:${col}40;background:${col}14;">
-                    ${this._domainIconSvg(iconCat, 15)}
+                <button type="button" class="mg-switch-row cs-source-row" role="switch" aria-checked="${isAct}" data-source="${cat.id}">
+                  <span style="display:flex;align-items:center;gap:14px;min-width:0;flex:1;">
+                    <span class="cs-icon-box lg" style="color:${col};background:${col}18;">
+                      ${this._domainIconSvg(iconCat, 16)}
+                    </span>
+                    <span class="mg-row-main">
+                      <span class="mg-row-name">${this._escapeHtml(cat.label)} <span class="cs-count">${count}</span></span>
+                      <span class="mg-row-desc">${this._escapeHtml(cat.sub)}</span>
+                    </span>
                   </span>
-                  <div class="preset-body">
-                    <div class="preset-head">
-                      <span class="bar-title">${this._escapeHtml(cat.label)}</span>
-                      <span class="check-dot sm ${isAct ? "active hc-check-pop" : ""}" aria-hidden="true">${isAct ? "✓" : ""}</span>
-                    </div>
-                    <span class="bar-desc">${this._escapeHtml(cat.sub)}</span>
-                    <span class="meta" style="display:block;margin-top:4px;">${count} beschikbaar</span>
-                  </div>
+                  <span class="cs-switch-pill ${isAct ? "on" : ""}" aria-hidden="true"><span class="cs-switch-knob"></span></span>
                 </button>`;
             }).join("")}
           </div>
-
-          <div class="step-footer">
-            <button class="btn-secondary" data-wizard-step="1">← Terug</button>
-            <button class="btn-primary" data-wizard-step="3" ${this._activeSources.size === 0 ? "disabled" : ""}>Verder naar kiezen →</button>
-          </div>
-        </section>`;
+        </div>`;
     } else if (step === 3) {
       const related = this._findRelatedItems();
-      stepContent = `
-        <section class="step-card hc-step-enter">
-          <div class="step-header">
+      bodyHtml = `
+        <div class="mg-step-body">
+          <div class="mg-head-row">
             <div>
-              <h2 class="step-title">Kies wat je wilt meesturen</h2>
-              <p class="step-sub">Klik een kaart aan om op te nemen in je prompt.</p>
+              <h3 class="mg-heading">Kies wat je wilt meesturen</h3>
+              <p class="mg-sub">Tik items aan om ze toe te voegen aan je prompt.</p>
             </div>
-            <div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;">
-              <label class="toggle-check"><input type="checkbox" id="showEntityIdsToggle" ${this._showEntityIds ? "checked" : ""} /> Technische details</label>
-              <label class="toggle-check"><input type="checkbox" id="noiseToggle" ${this._includeNoise ? "checked" : ""} /> Diagnostiek</label>
-              <label class="toggle-check"><input type="checkbox" id="privacyToggle" ${this._maskSensitive ? "checked" : ""} /> Privacy</label>
-            </div>
+            <span class="mg-summary-line">${selCount} geselecteerd</span>
           </div>
 
-          <input type="text" id="searchInput" placeholder="Zoek op naam, kamer of eigenschap..." value="${this._escapeHtml(this._search)}" />
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <input type="text" id="searchInput" placeholder="Zoek op naam, kamer of eigenschap..." value="${this._escapeHtml(this._search)}" />
 
-          <div class="chip-row">
-            <button class="chip-btn ${this._areaFilter === "all" ? "active" : ""}" data-area="all">Alle kamers</button>
-            ${this._areas
-              .map(
-                (a) =>
-                  `<button class="chip-btn ${this._areaFilter === a.id ? "active" : ""}" data-area="${this._escapeHtml(a.id)}">${this._escapeHtml(a.name)}</button>`
-              )
-              .join("")}
+            <div class="chip-row">
+              <button type="button" class="chip-btn ${this._areaFilter === "all" ? "active" : ""}" data-area="all">Alle kamers</button>
+              ${this._areas
+                .map(
+                  (a) =>
+                    `<button type="button" class="chip-btn ${this._areaFilter === a.id ? "active" : ""}" data-area="${this._escapeHtml(a.id)}">${this._escapeHtml(a.name)}</button>`
+                )
+                .join("")}
+            </div>
+
+            ${
+              this._activeSources.has("entities")
+                ? `<div class="chip-row">
+                    ${DOMAIN_FILTERS.map(
+                      (d) =>
+                        `<button type="button" class="chip-btn ${this._domainFilter === d.id ? "active" : ""}" data-domain="${d.id}">${d.label}</button>`
+                    ).join("")}
+                  </div>`
+                : ""
+            }
+
+            <div class="cs-toggles-strip">
+              <label class="cs-mini-switch">
+                <span>Privacy</span>
+                <input type="checkbox" class="mg-switch-input" id="privacyToggle" ${this._maskSensitive ? "checked" : ""} />
+                <span class="mg-switch-track sm" aria-hidden="true"><span class="mg-switch-thumb sm"></span></span>
+              </label>
+              <label class="cs-mini-switch">
+                <span>Technische details</span>
+                <input type="checkbox" class="mg-switch-input" id="showEntityIdsToggle" ${this._showEntityIds ? "checked" : ""} />
+                <span class="mg-switch-track sm" aria-hidden="true"><span class="mg-switch-thumb sm"></span></span>
+              </label>
+              <label class="cs-mini-switch">
+                <span>Diagnostiek</span>
+                <input type="checkbox" class="mg-switch-input" id="noiseToggle" ${this._includeNoise ? "checked" : ""} />
+                <span class="mg-switch-track sm" aria-hidden="true"><span class="mg-switch-thumb sm"></span></span>
+              </label>
+            </div>
           </div>
-
-          ${
-            this._activeSources.has("entities")
-              ? `<div class="chip-row">
-                  ${DOMAIN_FILTERS.map(
-                    (d) =>
-                      `<button class="chip-btn ${this._domainFilter === d.id ? "active" : ""}" data-domain="${d.id}">${d.label}</button>`
-                  ).join("")}
-                </div>`
-              : ""
-          }
 
           ${
             related.length > 0
               ? `<div class="related-drawer">
                   <div class="related-drawer-head">
-                    <button class="related-toggle" id="toggleRelatedBtn" aria-expanded="${this._relatedOpen ? "true" : "false"}">
-                      <span>${related.length} gekoppelde ${related.length === 1 ? "suggestie" : "suggesties"} gevonden</span>
-                      <span class="meta" id="relatedToggleText"><span class="mobile-hide">— ${this._relatedOpen ? "Verberg" : "Bekijk suggesties"}</span> ${this._relatedOpen ? "▲" : "▼"}</span>
+                    <button type="button" class="related-toggle" id="toggleRelatedBtn" aria-expanded="${this._relatedOpen ? "true" : "false"}">
+                      <span>${related.length} gekoppelde ${related.length === 1 ? "suggestie" : "suggesties"}</span>
+                      <span class="meta" id="relatedToggleText"><span class="mobile-hide">— ${this._relatedOpen ? "Verberg" : "Bekijk"}</span> ${this._relatedOpen ? "▲" : "▼"}</span>
                     </button>
-                    <button class="btn-primary" id="addAllRelatedBtn" style="padding:6px 12px;font-size:12px;">Voeg alles toe</button>
+                    <button type="button" class="btn-primary" id="addAllRelatedBtn" style="padding:5px 12px;font-size:12px;">Alles toevoegen</button>
                   </div>
                   <div class="hc-accordion" id="relatedAccordion" data-open="${this._relatedOpen ? "true" : "false"}">
                     <div class="hc-accordion-inner">
@@ -3075,7 +3718,7 @@ class HomeContextPanel extends HTMLElement {
                           ${related
                             .map(
                               (rel) =>
-                                `<button class="chip-btn add-related-btn" data-rel-key="${this._escapeHtml(rel.key)}" data-rel-src="${this._escapeHtml(rel.source)}">+ ${this._escapeHtml(rel.name)} <span style="opacity:0.7;">· ${this._escapeHtml(rel.reason)}</span></button>`
+                                `<button type="button" class="chip-btn add-related-btn" data-rel-key="${this._escapeHtml(rel.key)}" data-rel-src="${this._escapeHtml(rel.source)}">+ ${this._escapeHtml(rel.name)} <span style="opacity:0.7;">· ${this._escapeHtml(rel.reason)}</span></button>`
                             )
                             .join("")}
                         </div>
@@ -3088,38 +3731,35 @@ class HomeContextPanel extends HTMLElement {
 
           ${
             this._loading
-              ? `<div class="item-grid" aria-busy="true" aria-label="Gegevens laden">
-                  ${[0, 1, 2, 3, 4, 5]
-                    .map(() => `<div class="hc-skeleton-card hc-skeleton"></div>`)
+              ? `<div class="mg-rows mg-border-y" aria-busy="true" aria-label="Gegevens laden">
+                  ${[0, 1, 2, 3, 4]
+                    .map(() => `<div class="hc-skeleton-card hc-skeleton" style="height:52px;border-radius:8px;margin:6px 0;"></div>`)
                     .join("")}
                 </div>`
               : activeSourceSections.length === 0
-                ? `<div class="wizard-empty" style="text-align:center;">
-                    Je hebt nog geen broncategorie geactiveerd.
-                    <div style="margin-top:8px;"><button class="btn-primary" data-wizard-step="2" style="padding:6px 12px;font-size:12px;">Kies bronnen bij stap 2</button></div>
+                ? `<div class="mg-dashed-box">
+                    <p class="mg-empty-inline">Er staat nog geen broncategorie aan.</p>
+                    <button type="button" class="btn-primary" data-wizard-step="2">Kies bronnen bij stap 2</button>
                   </div>`
                 : activeSourceSections
                     .map((sec) => {
                       const items = this._getItemsForSource(sec.id);
                       const selectedInSec = items.filter((it) => this._selectedIds.has(it.key)).length;
                       return `
-                        <div class="source-section">
-                          <div class="actions">
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                              <span style="font-size:14px;font-weight:700;">${this._escapeHtml(sec.label)}</span>
-                              <span class="meta">${selectedInSec} / ${items.length}</span>
-                            </div>
-                            <div style="display:flex;gap:8px;">
-                              <button class="btn-secondary select-src-btn" data-src="${sec.id}" ${items.length === 0 ? "disabled" : ""}>Alles selecteren (${items.length})</button>
-                              <button class="btn-secondary deselect-src-btn" data-src="${sec.id}" ${selectedInSec === 0 ? "disabled" : ""}>Deselecteer</button>
+                        <div style="display:flex;flex-direction:column;gap:6px;">
+                          <div class="mg-list-head">
+                            <span style="font-size:12.5px;font-weight:600;">${this._escapeHtml(sec.label)} <span class="cs-count">${selectedInSec}/${items.length}</span></span>
+                            <div style="display:flex;gap:12px;">
+                              <button type="button" class="link-quiet select-src-btn" style="color:var(--hc-accent,#0284c7);font-weight:500;" data-src="${sec.id}" ${items.length === 0 ? "disabled" : ""}>Alles (${items.length})</button>
+                              <button type="button" class="link-quiet deselect-src-btn" data-src="${sec.id}" ${selectedInSec === 0 ? "disabled" : ""}>Wis</button>
                             </div>
                           </div>
-                          <div class="item-grid">
-                            ${
-                              items.length === 0
-                                ? `<p class="meta">Geen items gevonden voor dit filter.</p>`
-                                : items
-                                    .map((item, idx) => {
+                          ${
+                            items.length === 0
+                              ? `<p class="mg-empty-inline" style="padding:12px 0;border-top:1px solid var(--hc-border);">Geen items gevonden voor dit filter.</p>`
+                              : `<div class="mg-rows mg-border-y">
+                                  ${items
+                                    .map((item) => {
                                       const isSel = this._selectedIds.has(item.key);
                                       const vis = item.visual || { category: "other", color: "#64748b", label: "Item" };
                                       const summaryLine =
@@ -3131,52 +3771,44 @@ class HomeContextPanel extends HTMLElement {
                                         .filter(Boolean)
                                         .join(" · ");
                                       return `
-                                  <button class="item-tile hc-card-reveal ${isSel ? "selected" : ""}" style="--hc-idx:${idx};" data-key="${this._escapeHtml(item.key)}" data-src="${sec.id}" aria-pressed="${isSel}">
-                                    <div class="tile-head">
-                                      <span class="tile-icon sm" style="color:${vis.color};border-color:${vis.color}40;background:${vis.color}14;">
-                                        ${this._domainIconSvg(vis.category, 14)}
-                                      </span>
-                                      <span class="tile-title">${this._escapeHtml(item.name)}</span>
-                                      <span class="check-dot ${isSel ? "active hc-check-pop" : ""}" aria-hidden="true">${isSel ? "✓" : ""}</span>
-                                    </div>
-                                    <span class="tile-summary">${this._escapeHtml(summaryLine)}</span>
-                                    <span class="tile-meta-line">${this._escapeHtml(metaLine)}</span>
-                                    ${
-                                      this._showEntityIds
-                                        ? `<div class="tile-foot">
-                                            ${item.spatialBadge ? `<span class="spatial-tag">${this._escapeHtml(item.spatialBadge)}</span>` : ""}
-                                            <span class="entity-id-line" title="${this._escapeHtml(item.technicalId)}">${this._escapeHtml(item.technicalId)}</span>
-                                          </div>`
-                                        : ""
-                                    }
-                                  </button>`;
+                                        <button type="button" class="cs-item-row ${isSel ? "selected" : ""}" data-key="${this._escapeHtml(item.key)}" data-src="${sec.id}" aria-pressed="${isSel}">
+                                          <span class="cs-icon-box" style="color:${vis.color};background:${vis.color}18;">
+                                            ${this._domainIconSvg(vis.category, 14)}
+                                          </span>
+                                          <span class="mg-row-main">
+                                            <span class="mg-row-name">${this._escapeHtml(item.name)}</span>
+                                            <span class="mg-row-desc" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this._escapeHtml(summaryLine)}</span>
+                                            ${
+                                              this._showEntityIds
+                                                ? `<span class="entity-id-line" style="margin-top:2px;" title="${this._escapeHtml(item.technicalId)}">${item.spatialBadge ? `${this._escapeHtml(item.spatialBadge)} · ` : ""}${this._escapeHtml(item.technicalId)}</span>`
+                                                : ""
+                                            }
+                                          </span>
+                                          <span class="cs-row-meta mobile-hide">${this._escapeHtml(metaLine)}</span>
+                                          <span class="check-dot ${isSel ? "active hc-check-pop" : ""}" aria-hidden="true">${isSel ? "✓" : ""}</span>
+                                        </button>`;
                                     })
-                                    .join("")
-                            }
-                          </div>
+                                    .join("")}
+                                </div>`
+                          }
                         </div>`;
                     })
                     .join("")
           }
-
-          <div class="step-footer">
-            <button class="btn-secondary" data-wizard-step="2">← Terug</button>
-            <button class="btn-primary" data-wizard-step="4">Bekijk prompt →</button>
-          </div>
-        </section>`;
+        </div>`;
     } else {
       const selectedArr = Array.from(this._selectedIds);
-      stepContent = `
-        <section class="step-card hc-step-enter">
-          <div class="step-header">
+      bodyHtml = `
+        <div class="mg-step-body">
+          <div class="mg-head-row">
             <div>
-              <h2 class="step-title">Klaar voor je AI</h2>
-              <p class="step-sub">Controleer of bewerk de tekst en plak hem direct in ChatGPT of Gemini.</p>
+              <h3 class="mg-heading">Klaar voor je AI</h3>
+              <p class="mg-sub">Controleer of bewerk de tekst en plak hem direct in ChatGPT, Gemini of Claude.</p>
             </div>
             <div style="text-align:right;">
-              <span class="meta" style="display:block;font-weight:600;color:var(--primary-text-color);">${charCount.toLocaleString()} tekens · ~${tokenEstimate.toLocaleString()} tokens</span>
-              <div class="dock-meter-wrap" style="justify-content:flex-end;margin-top:4px;">
-                <div class="token-meter">
+              <span class="mg-summary-line" style="display:block;font-weight:500;">${charCount.toLocaleString()} tekens · ~${tokenEstimate.toLocaleString()} tokens</span>
+              <div class="dock-meter-wrap" style="justify-content:flex-end;margin-top:6px;">
+                <div class="token-meter" style="height:3px;">
                   <div class="token-meter-fill ${tokenMeta.level}" style="width:${tokenMeta.percent}%;"></div>
                 </div>
                 <span class="meta">${tokenMeta.label}</span>
@@ -3186,11 +3818,11 @@ class HomeContextPanel extends HTMLElement {
 
           ${
             selectedArr.length > 0
-              ? `<div class="chip-row">
+              ? `<div class="chip-row" style="padding-bottom:12px;border-bottom:1px solid var(--hc-border);">
                   ${selectedArr
                     .map(
                       (k) =>
-                        `<button class="chip-btn selected-chip" data-remove-key="${this._escapeHtml(k)}">${this._escapeHtml(this._getItemLabelByKey(k))} <span aria-hidden="true">×</span></button>`
+                        `<button type="button" class="chip-btn selected-chip" data-remove-key="${this._escapeHtml(k)}">${this._escapeHtml(this._getItemLabelByKey(k))} <span aria-hidden="true">×</span></button>`
                     )
                     .join("")}
                 </div>`
@@ -3199,300 +3831,422 @@ class HomeContextPanel extends HTMLElement {
 
           ${
             this._customCards.length > 0
-              ? `<div class="tip">Meegegeven custom cards: <strong>${this._escapeHtml(this._customCards.join(", "))}</strong></div>`
+              ? `<p class="mg-sub" style="margin:0;">Meegegeven custom cards: <strong>${this._escapeHtml(this._customCards.join(", "))}</strong></p>`
               : ""
           }
 
           ${
             tokenEstimate > TOKEN_WARNING_THRESHOLD
-              ? `<div class="warn-box">Let op: deze context is ~${tokenEstimate.toLocaleString()} tokens groot. Overweeg een subselectie per kamer of zet diagnostiek uit voor gratis web-LLM's.</div>`
+              ? `<div class="warn-box">Let op: deze context is ~${tokenEstimate.toLocaleString()} tokens groot. Overweeg een subselectie per kamer of zet diagnostiek uit.</div>`
               : ""
           }
 
-          <textarea id="outputArea" class="mono" placeholder="Selecteer bij stap 3 een of meer items om je prompt op te bouwen...">${this._escapeHtml(this._outputText)}</textarea>
-
-          <div class="step-footer">
-            <div class="footer-btns">
-              <button class="btn-secondary" data-wizard-step="3">← Selectie aanpassen</button>
-              <button class="btn-secondary" id="clearBtn">Wis alles</button>
-            </div>
-            <button class="btn-primary ${this._copied ? "btn-copied" : ""}" id="copyBtn" ${!this._outputText ? "disabled" : ""}>${this._copied ? "✓ Gekopieerd!" : "Kopieer prompt"}</button>
-          </div>
-        </section>`;
+          <textarea id="outputArea" class="mg-textarea mono" rows="12" style="min-height:240px;" placeholder="Selecteer bij stap 3 een of meer items om je prompt op te bouwen...">${this._escapeHtml(this._outputText)}</textarea>
+        </div>`;
     }
 
     return `
-      <nav class="wizard-nav" aria-label="Context Studio stappenplan">
-        ${wizardSteps
-          .map((ws) => {
-            const isAct = step === ws.num;
-            return `
-              <button class="wizard-nav-btn ${isAct ? "active" : ""} ${ws.done && !isAct ? "done" : ""}" data-wizard-step="${ws.num}" ${isAct ? 'aria-current="step"' : ""}>
-                <span class="wizard-nav-num">${ws.done && !isAct ? "✓" : ws.num}</span>
-                <span class="wizard-nav-text">
-                  <span class="wizard-nav-label">${ws.label}</span>
-                  <span class="wizard-nav-sub">${this._escapeHtml(ws.sub)}</span>
-                </span>
-              </button>`;
-          })
-          .join("")}
-      </nav>
-      ${stepContent}
-      ${renderDock()}
+      <div class="mg-shell hc-step-enter">
+        <div class="mg-top-row">
+          <div>
+            <h2 class="step-title" style="font-size:20px;">Context Studio</h2>
+            <p class="step-sub">Stel in vier rustige stappen een schone context voor je AI samen.</p>
+          </div>
+          <p class="mg-summary-line">
+            ${this._activeSources.size} ${this._activeSources.size === 1 ? "bron" : "bronnen"} · ${selCount} gekozen · ~${tokenEstimate.toLocaleString()} tokens
+          </p>
+        </div>
+
+        <div class="mg-stepper-wrap">
+          <nav class="mg-stepper" aria-label="Context Studio stappenplan">
+            ${wizardSteps
+              .map((ws) => {
+                const isAct = step === ws.num;
+                return `
+                  <button type="button" class="mg-step-btn ${isAct ? "active" : ""} ${ws.done && !isAct ? "done" : ""}" data-wizard-step="${ws.num}" ${isAct ? 'aria-current="step"' : ""}>
+                    <span class="mg-step-num">${ws.done && !isAct ? "✓" : ws.num}</span>
+                    <span class="mg-step-text">
+                      <span class="mg-step-label">${ws.label}</span>
+                      <span class="mg-step-sub">${this._escapeHtml(ws.sub)}</span>
+                    </span>
+                  </button>`;
+              })
+              .join("")}
+          </nav>
+          <div class="mg-progress-track" aria-hidden="true">
+            <div class="mg-progress-fill" style="transform:scaleX(${step / 4});"></div>
+          </div>
+        </div>
+
+        <div class="mg-stage ${dirClass}">
+          ${bodyHtml}
+
+          <div class="mg-footer">
+            <div style="display:flex;align-items:center;gap:12px;">
+              ${
+                step > 1
+                  ? `<button type="button" class="link-quiet" data-wizard-step="${step - 1}">← ${step === 4 ? "Selectie aanpassen" : "Terug"}</button>`
+                  : `<span class="meta">${this._escapeHtml(activePreset.tip)}</span>`
+              }
+              ${step === 4 ? `<button type="button" class="link-quiet" id="clearBtn">Wis alles</button>` : ""}
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;margin-left:auto;">
+              ${step === 1 ? `<button type="button" class="link-quiet" data-wizard-step="3">Direct naar kiezen</button><button type="button" class="btn-primary" data-wizard-step="2">Verder naar bronnen →</button>` : ""}
+              ${step === 2 ? `<button type="button" class="btn-primary" data-wizard-step="3" ${this._activeSources.size === 0 ? "disabled" : ""}>Verder naar kiezen →</button>` : ""}
+              ${step === 3 ? `<button type="button" class="btn-primary" data-wizard-step="4">Bekijk prompt →</button>` : ""}
+              ${step === 4 ? `<button type="button" class="btn-primary ${this._copied ? "btn-copied" : ""}" id="copyBtn" ${!this._outputText ? "disabled" : ""}>${this._copied ? "✓ Gekopieerd!" : "Kopieer prompt"}</button>` : ""}
+            </div>
+          </div>
+        </div>
+
+        ${renderDock()}
+      </div>
     `;
   }
 
   _renderManageView() {
     const descEntries = Object.entries(this._descriptions);
     const catDefs = [
-      { id: "automations", label: "Automations", domain: "automation", icon: "automation" },
-      { id: "scripts", label: "Scripts", domain: "script", icon: "script" },
-      { id: "scenes", label: "Scenes", domain: "scene", icon: "scene" },
+      { id: "automations", label: "Automations", domain: "automation" },
+      { id: "scripts", label: "Scripts", domain: "script" },
+      { id: "scenes", label: "Scenes", domain: "scene" },
     ];
     const activeCat = catDefs.find((c) => c.id === this._feedbackCategory) || catDefs[0];
     const totalInCat = this._entities.filter((e) => e.domain === activeCat.domain);
     const missingInCat = totalInCat.filter((e) => !this._descriptions[e.entity_id]);
     const targetCount = this._feedbackOnlyMissing ? missingInCat.length : totalInCat.length;
     const totalPlacedDevices = this._floorplans.reduce((acc, f) => acc + (f.devices?.length || 0), 0);
+    const step = this._manageStep || 1;
+    const dirClass = this._manageDir === "back" ? "hc-wiz-enter-back" : "hc-wiz-enter-fwd";
 
-    return `
-      ${
-        this._statusMessage
-          ? `<div class="tip hc-inline-notice">
-              <span>${this._escapeHtml(this._statusMessage)}</span>
-              <button class="btn-secondary" id="dismissStatusBtn">Sluiten</button>
-            </div>`
-          : ""
-      }
+    const manageSteps = [
+      {
+        num: 1,
+        label: "Categorie",
+        sub: activeCat.label,
+        done: Boolean(this._feedbackExportPrompt) || step > 1,
+      },
+      {
+        num: 2,
+        label: "AI-prompt",
+        sub: this._feedbackParseResult?.ok
+          ? "Klaar om op te slaan"
+          : this._feedbackExportPrompt
+            ? "Prompt klaar"
+            : "Kopieer & plak",
+        done: Boolean(this._feedbackParseResult?.ok),
+      },
+      {
+        num: 3,
+        label: "Voorkeuren",
+        sub: `${this._customCards.length} kaart${this._customCards.length === 1 ? "" : "en"} actief`,
+        done: step > 3,
+      },
+      {
+        num: 4,
+        label: "Opgeslagen",
+        sub: `${descEntries.length} items`,
+        done: false,
+      },
+    ];
 
-      <section class="hc-manage-section hc-step-enter">
-        <div class="step-header">
+    const extraCustomCards = this._customCards.filter((c) => !AVAILABLE_CUSTOM_CARDS.includes(c));
+    const q = (this._savedDescSearch || "").trim().toLowerCase();
+    const filteredSaved = descEntries.filter(
+      ([id, text]) => !q || `${id} ${text}`.toLowerCase().includes(q)
+    );
+
+    let stepBodyHtml = "";
+    if (step === 1) {
+      stepBodyHtml = `
+        <div class="mg-step-body">
           <div>
-            <h2 class="step-title">Overzicht</h2>
-            <p class="step-sub">Alles blijft lokaal opgeslagen in je eigen Home Assistant.</p>
+            <h3 class="mg-heading">Kies wat je wilt samenvatten</h3>
+            <p class="mg-sub">Selecteer een onderdeel. Je krijgt daarna één kant-en-klare prompt voor ChatGPT, Gemini of Claude — zonder API-sleutel.</p>
           </div>
-        </div>
-        <div class="hc-stat-strip">
-          <div class="hc-stat-cell">
-            <span class="meta">Uitleg opgeslagen</span>
-            <strong class="hc-stat-num">${descEntries.length}</strong>
-          </div>
-          <div class="hc-stat-cell">
-            <span class="meta">Op plattegrond</span>
-            <strong class="hc-stat-num">${totalPlacedDevices} <span class="hc-stat-unit">op ${this._floorplans.length} verd.</span></strong>
-          </div>
-          <div class="hc-stat-cell">
-            <span class="meta">Custom cards</span>
-            <strong class="hc-stat-num">${this._customCards.length}</strong>
-          </div>
-          <div class="hc-stat-cell">
-            <span class="meta">Filter &amp; privacy</span>
-            <strong class="hc-stat-val">${this._maskSensitive ? "Masking aan" : "Masking uit"} · ${!this._includeNoise ? "Ruis verborgen" : "Alles aan"}</strong>
-          </div>
-        </div>
-      </section>
 
-      <section class="hc-manage-section">
-        <div class="step-header">
+          <div class="mg-cat-grid" role="group" aria-label="Categorie kiezen">
+            ${catDefs
+              .map((cat) => {
+                const allItems = this._entities.filter((e) => e.domain === cat.domain);
+                const missItems = allItems.filter((e) => !this._descriptions[e.entity_id]);
+                const active = this._feedbackCategory === cat.id;
+                return `
+                  <button type="button" class="mg-cat-card ${active ? "active" : ""}" data-fb-cat="${cat.id}" aria-pressed="${active ? "true" : "false"}">
+                    <span class="mg-cat-title">${this._escapeHtml(cat.label)}</span>
+                    <span class="mg-cat-sub">${missItems.length === 0 ? `Alle ${allItems.length} klaar` : `${missItems.length} van ${allItems.length} ontbreekt`}</span>
+                  </button>`;
+              })
+              .join("")}
+          </div>
+
+          <div class="mg-list-block">
+            <div class="mg-list-head">
+              <span class="mg-list-title">${this._escapeHtml(activeCat.label)} (${totalInCat.length})</span>
+              <label class="toggle-check" style="font-size:12px;">
+                <input type="checkbox" id="fbOnlyMissing" ${this._feedbackOnlyMissing ? "checked" : ""} />
+                Alleen zonder uitleg (${missingInCat.length})
+              </label>
+            </div>
+            ${
+              totalInCat.length === 0
+                ? `<p class="mg-empty-inline">Geen ${this._escapeHtml(activeCat.label.toLowerCase())} gevonden.</p>`
+                : `<div class="mg-rows mg-scroll-list">
+                    ${totalInCat
+                      .map((ent) => {
+                        const existingDesc = this._descriptions[ent.entity_id];
+                        return `
+                          <div class="mg-row">
+                            <div class="mg-row-main">
+                              <span class="mg-row-name">${this._escapeHtml(ent.name || ent.entity_id)}</span>
+                              <span class="mg-row-desc ${existingDesc ? "" : "missing"}">${this._escapeHtml(existingDesc || "Nog geen samenvatting")}</span>
+                            </div>
+                            <span class="mg-row-status ${existingDesc ? "done" : ""}">${existingDesc ? "Klaar" : "Ontbreekt"}</span>
+                          </div>`;
+                      })
+                      .join("")}
+                  </div>`
+            }
+          </div>
+        </div>`;
+    } else if (step === 2) {
+      stepBodyHtml = `
+        <div class="mg-step-body">
           <div>
-            <h2 class="step-title">Automatische uitleg maken</h2>
-            <p class="step-sub">Laat je AI in één keer een korte Nederlandse samenvatting schrijven per automation, script of scène — zonder API-sleutel.</p>
+            <h3 class="mg-heading">Kopieer de prompt &amp; plak het antwoord terug</h3>
+            <p class="mg-sub">Stuur de prompt hieronder naar je favoriete AI en plak daarna het JSON-resultaat terug om direct op te slaan.</p>
           </div>
-        </div>
 
-        <div class="hc-timeline">
-          <div class="hc-timeline-item">
-            <span class="hc-timeline-dot ${this._feedbackExportPrompt ? "done" : "active"}">${this._feedbackExportPrompt ? "✓" : "1"}</span>
-            <div class="wizard-step hc-flat-step ${this._feedbackExportPrompt ? "" : "is-active"}">
-              <div>
-                <strong style="font-size:14px;display:block;">Kies een categorie en maak de prompt</strong>
-                <span class="meta">Selecteer wat je wilt samenvatten.</span>
-              </div>
-
-              <div class="hc-seg-row" role="group" aria-label="Categorie kiezen">
-                ${catDefs
-                  .map((cat) => {
-                    const allItems = this._entities.filter((e) => e.domain === cat.domain);
-                    const missItems = allItems.filter((e) => !this._descriptions[e.entity_id]);
-                    const active = this._feedbackCategory === cat.id;
-                    return `
-                      <button type="button" class="hc-cat-btn ${active ? "active" : ""}" data-fb-cat="${cat.id}">
-                        <span class="hc-cat-title">${this._escapeHtml(cat.label)}</span>
-                        <span class="meta">${missItems.length === 0 ? `${allItems.length} klaar` : `${missItems.length} van ${allItems.length} mist`}</span>
-                      </button>`;
-                  })
-                  .join("")}
-              </div>
-
-              ${
-                totalInCat.length > 0
-                  ? `<div class="hc-flat-list">
-                      ${totalInCat
-                        .map((ent) => {
-                          const existingDesc = this._descriptions[ent.entity_id];
-                          return `
-                            <div class="hc-flat-row">
-                              <div style="min-width:0;flex:1;">
-                                <span class="overview-name">${this._escapeHtml(ent.name || ent.entity_id)}</span>
-                                ${
-                                  existingDesc
-                                    ? `<span class="overview-desc">${this._escapeHtml(existingDesc)}</span>`
-                                    : `<span class="overview-desc missing">Nog geen uitleg</span>`
-                                }
-                              </div>
-                              <span class="hc-row-status ${existingDesc ? "done" : ""}">${existingDesc ? "Klaar" : "Ontbreekt"}</span>
-                            </div>`;
-                        })
-                        .join("")}
-                    </div>`
-                  : `<p class="meta" style="margin:0;">Geen ${this._escapeHtml(activeCat.label.toLowerCase())} gevonden.</p>`
-              }
-
-              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
-                <label class="toggle-check" style="font-size:13px;">
-                  <input type="checkbox" id="fbOnlyMissing" ${this._feedbackOnlyMissing ? "checked" : ""} />
-                  Alleen zonder uitleg (${missingInCat.length} van ${totalInCat.length})
-                </label>
-
-                <button class="btn-primary" id="generateBatchBtn" ${this._feedbackGenerating || targetCount === 0 ? "disabled" : ""}>
-                  ${
-                    this._feedbackGenerating
-                      ? "Gegevens ophalen..."
-                      : targetCount === 0
-                        ? `Alles voorzien van uitleg`
-                        : `Maak prompt (${Math.min(targetCount, FEEDBACK_BATCH_LIMIT)})`
-                  }
-                </button>
-              </div>
+          <div class="mg-sub-block">
+            <div class="mg-list-head">
+              <span class="mg-list-title">Stap A · Prompt voor ChatGPT, Gemini of Claude</span>
+              <button type="button" class="link-quiet" id="generateBatchBtn" ${this._feedbackGenerating || targetCount === 0 ? "disabled" : ""} style="color:var(--hc-accent,#0284c7);font-weight:600;">
+                ${this._feedbackGenerating ? "Ophalen..." : this._feedbackExportPrompt ? "Opnieuw genereren" : "Prompt aanmaken"}
+              </button>
             </div>
+            ${
+              this._feedbackExportPrompt
+                ? `<textarea class="mono mg-textarea" id="feedbackPromptArea" readonly rows="5">${this._escapeHtml(this._feedbackExportPrompt)}</textarea>
+                   <div>
+                     <button type="button" class="btn-primary" id="copyFeedbackPromptBtn">
+                       ${this._feedbackExportCopied ? "✓ Gekopieerd — plak in je AI" : "Kopieer prompt"}
+                     </button>
+                   </div>`
+                : `<div class="mg-dashed-box">
+                     <p class="mg-empty-inline">${targetCount === 0 ? "Alle items in deze categorie hebben al een samenvatting." : `Nog geen prompt aangemaakt voor ${this._escapeHtml(activeCat.label.toLowerCase())}.`}</p>
+                     ${targetCount > 0 ? `<button type="button" class="btn-primary" id="generateBatchEmptyBtn">Genereer prompt</button>` : ""}
+                   </div>`
+            }
           </div>
 
-          <div class="hc-timeline-item">
-            <span class="hc-timeline-dot ${this._feedbackExportCopied || this._feedbackParseResult?.ok ? "done" : this._feedbackExportPrompt ? "active" : ""}">${this._feedbackExportCopied || this._feedbackParseResult?.ok ? "✓" : "2"}</span>
-            <div class="wizard-step hc-flat-step ${this._feedbackExportPrompt ? "is-active" : "is-muted"}">
-              <div>
-                <strong style="font-size:14px;display:block;">Plak de prompt in ChatGPT, Gemini of Claude</strong>
-                <span class="meta">Kopieer het JSON-antwoord van je AI terug naar stap 3.</span>
-              </div>
-
+          <div class="mg-sub-block mg-divider-top">
+            <label for="feedbackJsonInput" class="mg-list-title">Stap B · Plak het JSON-antwoord van je AI</label>
+            <textarea id="feedbackJsonInput" class="mono mg-textarea" rows="4" placeholder='{"automation.voorbeeld": "Schakelt halverlichting aan bij beweging na zonsondergang"}'>${this._escapeHtml(this._feedbackJsonInput)}</textarea>
+            <div class="actions" style="justify-content:flex-start;gap:8px;">
+              <button type="button" class="btn-secondary" id="validateFeedbackBtn">Controleer antwoord</button>
               ${
-                this._feedbackExportPrompt
-                  ? `<textarea class="mono" readonly style="min-height:150px;">${this._escapeHtml(this._feedbackExportPrompt)}</textarea>
-                     <div>
-                       <button class="btn-primary" id="copyFeedbackPromptBtn">
-                         ${this._feedbackExportCopied ? "✓ Gekopieerd" : "Kopieer prompt"}
-                       </button>
-                     </div>`
-                  : `<span class="meta">Eerst afronden bij stap 1.</span>`
-              }
-            </div>
-          </div>
-
-          <div class="hc-timeline-item">
-            <span class="hc-timeline-dot ${this._feedbackParseResult?.ok ? "done" : this._feedbackExportCopied || this._feedbackJsonInput.trim() ? "active" : ""}">${this._feedbackParseResult?.ok ? "✓" : "3"}</span>
-            <div class="wizard-step hc-flat-step ${this._feedbackExportCopied || this._feedbackJsonInput.trim() || this._feedbackParseResult ? "is-active" : "is-muted"}">
-              <div>
-                <strong style="font-size:14px;display:block;">Plak het antwoord en sla op</strong>
-                <span class="meta">Na controle wordt de uitleg direct bewaard in Home Assistant.</span>
-              </div>
-
-              <textarea id="feedbackJsonInput" class="mono" style="min-height:115px;" placeholder='{"automation.voorbeeld": "Schakelt halverlichting aan bij beweging na zonsondergang"}'>${this._escapeHtml(this._feedbackJsonInput)}</textarea>
-
-              <div class="actions" style="justify-content:flex-start;">
-                <button class="btn-secondary" id="validateFeedbackBtn">Controleer antwoord</button>
-                ${
-                  this._feedbackParseResult?.ok
-                    ? `<button class="btn-primary" id="commitFeedbackBtn">Opslaan (${Object.keys(this._feedbackParseResult.entries).length})</button>`
-                    : ""
-                }
-              </div>
-
-              ${
-                this._feedbackParseResult
-                  ? this._feedbackParseResult.ok
-                    ? `<div class="tip">
-                        <strong>Geldig:</strong> ${Object.keys(this._feedbackParseResult.entries).length} item(s) klaar om op te slaan.${
-                          this._feedbackParseResult.unknownIds.length
-                            ? ` Onbekend: ${this._escapeHtml(this._feedbackParseResult.unknownIds.join(", "))}`
-                            : ""
-                        }
-                      </div>`
-                    : `<div class="warn-box">${this._escapeHtml(this._feedbackParseResult.error || "Controle mislukt")}</div>`
+                this._feedbackParseResult?.ok
+                  ? `<button type="button" class="btn-primary" style="background:#059669;" id="commitFeedbackBtn">✓ Opslaan (${Object.keys(this._feedbackParseResult.entries).length})</button>`
                   : ""
               }
             </div>
+            ${
+              this._feedbackParseResult
+                ? this._feedbackParseResult.ok
+                  ? `<div class="tip"><strong>Geldig antwoord:</strong> ${Object.keys(this._feedbackParseResult.entries).length} samenvatting(en) klaar om op te slaan.${
+                      this._feedbackParseResult.unknownIds.length
+                        ? ` Onbekende ID's: ${this._escapeHtml(this._feedbackParseResult.unknownIds.join(", "))}`
+                        : ""
+                    }</div>`
+                  : `<div class="warn-box"><strong>Controle nodig:</strong> ${this._escapeHtml(this._feedbackParseResult.error || "Controle mislukt")}</div>`
+                : ""
+            }
           </div>
-        </div>
-      </section>
-
-      <section class="hc-manage-section">
-        <div class="step-header">
+        </div>`;
+    } else if (step === 3) {
+      stepBodyHtml = `
+        <div class="mg-step-body">
           <div>
-            <h2 class="step-title">Voorkeuren</h2>
-            <p class="step-sub">Kies welke kaarten en privacy-instellingen standaard worden gebruikt.</p>
+            <h3 class="mg-heading">Voorkeuren &amp; privacy</h3>
+            <p class="mg-sub">Stel in welke bescherming en dashboardkaarten standaard actief zijn in Context Studio.</p>
           </div>
-        </div>
 
-        <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
-          <label class="toggle-check"><input type="checkbox" id="settingHideNoise" ${!this._includeNoise ? "checked" : ""} /> Diagnostische ruis standaard verbergen</label>
-          <label class="toggle-check"><input type="checkbox" id="settingMaskSensitive" ${this._maskSensitive ? "checked" : ""} /> Gevoelige gegevens (GPS, IP, tokens) standaard maskeren</label>
-          <label class="toggle-check"><input type="checkbox" id="settingIncludeEnriched" ${this._includeEnriched ? "checked" : ""} /> Opgeslagen uitleg standaard meesturen in prompts</label>
-        </div>
+          <div class="mg-rows mg-border-y">
+            <label class="mg-switch-row">
+              <div class="mg-row-main">
+                <span class="mg-row-name">Diagnostische ruis verbergen</span>
+                <span class="mg-row-desc">Laat updates, signaalsterkte en interne sensoren standaard buiten je selectie.</span>
+              </div>
+              <input type="checkbox" class="mg-switch-input" id="settingHideNoise" ${!this._includeNoise ? "checked" : ""} />
+              <span class="mg-switch-track" aria-hidden="true"><span class="mg-switch-thumb"></span></span>
+            </label>
+            <label class="mg-switch-row">
+              <div class="mg-row-main">
+                <span class="mg-row-name">Gevoelige gegevens maskeren</span>
+                <span class="mg-row-desc">Vervangt GPS-coördinaten, IP-adressen en tokens automatisch voordat je kopieert.</span>
+              </div>
+              <input type="checkbox" class="mg-switch-input" id="settingMaskSensitive" ${this._maskSensitive ? "checked" : ""} />
+              <span class="mg-switch-track" aria-hidden="true"><span class="mg-switch-thumb"></span></span>
+            </label>
+            <label class="mg-switch-row">
+              <div class="mg-row-main">
+                <span class="mg-row-name">Opgeslagen uitleg meesturen</span>
+                <span class="mg-row-desc">Voegt je korte samenvattingen automatisch toe aan elke Context Studio prompt.</span>
+              </div>
+              <input type="checkbox" class="mg-switch-input" id="settingIncludeEnriched" ${this._includeEnriched ? "checked" : ""} />
+              <span class="mg-switch-track" aria-hidden="true"><span class="mg-switch-thumb"></span></span>
+            </label>
+          </div>
 
-        <div style="display:flex;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid var(--hc-border);">
-          <strong style="font-size:13px;">Custom cards voor dashboard-prompts</strong>
-          <div class="chip-row">
-            ${AVAILABLE_CUSTOM_CARDS.map((card) => {
-              const active = this._customCards.includes(card);
-              return `
-                <button type="button" class="chip-btn ${active ? "soft-active" : ""}" data-card="${this._escapeHtml(card)}">
-                  ${active ? "✓ " : ""}${this._escapeHtml(card)}
-                </button>`;
-            }).join("")}
+          <div class="mg-sub-block">
+            <div>
+              <h4 class="mg-list-title">Custom cards voor dashboard-prompts</h4>
+              <p class="mg-row-desc">Aangevinkte kaarten worden automatisch als voorkeur meegegeven.</p>
+            </div>
+            <div class="mg-card-grid">
+              ${AVAILABLE_CUSTOM_CARDS.map((card) => {
+                const active = this._customCards.includes(card);
+                return `
+                  <button type="button" class="mg-card-btn ${active ? "active" : ""}" data-card="${this._escapeHtml(card)}" aria-pressed="${active ? "true" : "false"}">
+                    <span>${this._escapeHtml(card)}</span>
+                    ${active ? `<span aria-hidden="true" style="color:var(--hc-accent,#0284c7);">✓</span>` : ""}
+                  </button>`;
+              }).join("")}
+            </div>
+            <div style="display:flex;gap:8px;max-width:440px;">
+              <input type="text" id="customCardInput" placeholder="Andere kaartnaam (bijv. horizon-card)..." value="${this._escapeHtml(this._customCardInput)}" />
+              <button type="button" class="btn-secondary" id="addCustomCardBtn" style="white-space:nowrap;">+ Toevoegen</button>
+            </div>
+            ${
+              extraCustomCards.length > 0
+                ? `<div class="chip-row">${extraCustomCards
+                    .map(
+                      (extra) =>
+                        `<button type="button" class="chip-btn" data-card="${this._escapeHtml(extra)}">${this._escapeHtml(extra)} ×</button>`
+                    )
+                    .join("")}</div>`
+                : ""
+            }
           </div>
-          <div style="display:flex;gap:8px;max-width:440px;">
-            <input type="text" id="customCardInput" placeholder="Extra kaartnaam (bijv. horizon-card)" value="${this._escapeHtml(this._customCardInput)}" />
-            <button class="btn-secondary" id="addCustomCardBtn" style="white-space:nowrap;">Toevoegen</button>
+        </div>`;
+    } else {
+      stepBodyHtml = `
+        <div class="mg-step-body">
+          <div class="mg-head-row">
+            <div>
+              <h3 class="mg-heading">Opgeslagen uitleg</h3>
+              <p class="mg-sub">Bekijk, pas aan of verwijder opgeslagen samenvattingen.</p>
+            </div>
+            ${
+              descEntries.length > 0
+                ? `<input type="search" id="savedDescSearchInput" class="mg-search" placeholder="Zoek uitleg..." aria-label="Zoek in opgeslagen uitleg" value="${this._escapeHtml(this._savedDescSearch || "")}" />`
+                : ""
+            }
           </div>
-        </div>
-      </section>
-
-      <section class="hc-manage-section">
-        <div class="step-header">
-          <div>
-            <h2 class="step-title">Opgeslagen uitleg (${descEntries.length})</h2>
-            <p class="step-sub">Pas bestaande samenvattingen aan of verwijder ze.</p>
-          </div>
-        </div>
-        ${
-          descEntries.length === 0
-            ? `<p class="meta" style="margin:0;">Nog niets opgeslagen. Start hierboven bij stap 1.</p>`
-            : `<div class="hc-flat-list hc-flat-list-tall">
-                ${descEntries
-                  .map(
-                    ([itemId, text]) => `
-                  <div class="hc-flat-row" style="flex-direction:column;align-items:stretch;gap:6px;">
-                    <div class="actions">
-                      <strong style="font-size:12px;font-family:monospace;">${this._escapeHtml(itemId)}</strong>
-                      <div style="display:flex;gap:6px;">
-                        <button class="btn-secondary edit-desc-btn" data-id="${this._escapeHtml(itemId)}" style="padding:4px 9px;">Bewerk</button>
-                        <button class="btn-secondary del-desc-btn" data-id="${this._escapeHtml(itemId)}" style="padding:4px 9px;color:#e11d48;">Wis</button>
-                      </div>
-                    </div>
-                    ${
-                      this._editingDescriptionId === itemId
-                        ? `<div style="display:flex;gap:6px;">
-                            <input type="text" id="editDescField" value="${this._escapeHtml(this._editingDescriptionText)}" />
-                            <button class="btn-primary" id="saveEditDescBtn">Opslaan</button>
-                          </div>`
-                        : `<span style="font-size:13px;color:var(--secondary-text-color,#64748b);">${this._escapeHtml(text)}</span>`
-                    }
+          ${
+            descEntries.length === 0
+              ? `<div class="mg-dashed-box">
+                   <p class="mg-empty-inline">Nog geen samenvattingen opgeslagen.</p>
+                   <button type="button" class="btn-primary" data-manage-step="1">Start bij stap 1</button>
+                 </div>`
+              : filteredSaved.length === 0
+                ? `<p class="mg-empty-inline" style="text-align:center;padding:24px 0;">Geen resultaten voor "${this._escapeHtml(this._savedDescSearch)}".</p>`
+                : `<div class="mg-rows mg-border-y mg-scroll-list-tall">
+                    ${filteredSaved
+                      .map(
+                        ([itemId, text]) => `
+                      <div class="mg-saved-row">
+                        <div class="mg-saved-top">
+                          <code class="mg-code">${this._escapeHtml(itemId)}</code>
+                          <div style="display:flex;gap:6px;">
+                            <button type="button" class="link-quiet edit-desc-btn" data-id="${this._escapeHtml(itemId)}">Bewerk</button>
+                            <button type="button" class="link-quiet del-desc-btn" data-id="${this._escapeHtml(itemId)}" style="color:#e11d48;">Wis</button>
+                          </div>
+                        </div>
+                        ${
+                          this._editingDescriptionId === itemId
+                            ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                <input type="text" id="editDescField" style="flex:1;min-width:180px;" value="${this._escapeHtml(this._editingDescriptionText)}" />
+                                <button type="button" class="btn-primary" id="saveEditDescBtn">Opslaan</button>
+                                <button type="button" class="btn-secondary" id="cancelEditDescBtn">Annuleer</button>
+                              </div>`
+                            : `<p class="mg-saved-text">${this._escapeHtml(text)}</p>`
+                        }
+                      </div>`
+                      )
+                      .join("")}
                   </div>`
-                  )
-                  .join("")}
+          }
+        </div>`;
+    }
+
+    return `
+      <div class="mg-shell hc-step-enter">
+        <div class="mg-top-row">
+          <div>
+            <h2 class="step-title" style="font-size:20px;">Beheer</h2>
+            <p class="step-sub">Verrijk je slimme huis stap voor stap — alles blijft lokaal opgeslagen.</p>
+          </div>
+          <p class="mg-summary-line">
+            ${descEntries.length} uitleg · ${totalPlacedDevices} op kaart · ${this._customCards.length} cards · ${this._maskSensitive ? "Masking aan" : "Masking uit"}
+          </p>
+        </div>
+
+        ${
+          this._statusMessage
+            ? `<div class="tip hc-inline-notice">
+                <span>${this._escapeHtml(this._statusMessage)}</span>
+                <button type="button" class="btn-secondary" id="dismissStatusBtn">Sluiten</button>
               </div>`
+            : ""
         }
-      </section>
+
+        <div class="mg-stepper-wrap">
+          <nav class="mg-stepper" aria-label="Beheer stappenplan">
+            ${manageSteps
+              .map((ms) => {
+                const isAct = step === ms.num;
+                return `
+                  <button type="button" class="mg-step-btn ${isAct ? "active" : ""} ${ms.done && !isAct ? "done" : ""}" data-manage-step="${ms.num}" ${isAct ? 'aria-current="step"' : ""}>
+                    <span class="mg-step-num">${ms.done && !isAct ? "✓" : ms.num}</span>
+                    <span class="mg-step-text">
+                      <span class="mg-step-label">${ms.label}</span>
+                      <span class="mg-step-sub">${this._escapeHtml(ms.sub)}</span>
+                    </span>
+                  </button>`;
+              })
+              .join("")}
+          </nav>
+          <div class="mg-progress-track" aria-hidden="true">
+            <div class="mg-progress-fill" style="transform:scaleX(${step / 4});"></div>
+          </div>
+        </div>
+
+        <div class="mg-stage ${dirClass}">
+          ${stepBodyHtml}
+
+          <div class="mg-footer">
+            <div>
+              ${
+                step > 1
+                  ? `<button type="button" class="btn-secondary" data-manage-step="${step - 1}">← Vorige</button>`
+                  : `<span class="meta" style="font-variant-numeric:tabular-nums;">${targetCount} geselecteerd</span>`
+              }
+            </div>
+            <div>
+              ${
+                step === 1
+                  ? `<button type="button" class="btn-primary" id="mgNextGenerateBtn" ${this._feedbackGenerating || targetCount === 0 ? "disabled" : ""}>${this._feedbackGenerating ? "Ophalen..." : targetCount === 0 ? "Naar AI-prompt →" : "Genereer prompt →"}</button>`
+                  : step === 2
+                    ? `<button type="button" class="btn-secondary" data-manage-step="3">Voorkeuren →</button>`
+                    : step === 3
+                      ? `<button type="button" class="btn-primary" data-manage-step="4">Opgeslagen →</button>`
+                      : `<button type="button" class="btn-secondary" data-manage-step="1">Nieuwe uitleg maken →</button>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -3548,6 +4302,24 @@ class HomeContextPanel extends HTMLElement {
     const showEmptyRoomsOverlay =
       activeFloor && (activeFloor.rooms || []).length === 0 && !this._fpFullscreen;
 
+    const fpStep =
+      this._editorMode === "openings"
+        ? 2
+        : this._editorMode === "devices"
+          ? 3
+          : this._editorMode === "select" || this._editorMode === "locked"
+            ? 4
+            : 1;
+    const fpRoomCount = activeFloor ? (activeFloor.rooms || []).length : 0;
+    const fpOpeningCount = activeFloor ? (activeFloor.openings || []).length : 0;
+    const fpDevCount = activeFloor ? (activeFloor.devices || []).length : 0;
+    const fpSteps = [
+      { num: 1, label: "Ruimte", sub: `${fpRoomCount} ${fpRoomCount === 1 ? "kamer" : "kamers"}`, done: fpStep > 1 && fpRoomCount > 0 },
+      { num: 2, label: "Openingen", sub: `${fpOpeningCount} geplaatst`, done: fpStep > 2 && fpOpeningCount > 0 },
+      { num: 3, label: "Apparaten", sub: `${fpDevCount} op kaart`, done: fpStep > 3 && fpDevCount > 0 },
+      { num: 4, label: "Klaar", sub: this._selectedIds.size > 0 ? `${this._selectedIds.size} voor prompt` : "Overzicht & prompt", done: false },
+    ];
+
     return `
       ${
         this._statusMessage
@@ -3558,10 +4330,50 @@ class HomeContextPanel extends HTMLElement {
           : ""
       }
 
-      <section class="${this._fpFullscreen ? "hc-fs-enter fp-fs-card" : "fp-shell hc-step-enter"}">
+      <section class="${this._fpFullscreen ? "hc-fs-enter fp-fs-card" : "fp-shell-clean hc-step-enter"}">
         ${
           !this._fpFullscreen
-            ? `<div class="fp-topbar" role="toolbar" aria-label="Plattegrond werkbalk">
+            ? `<div class="fp-wiz-header">
+                <div class="mg-top-row">
+                  <div>
+                    <h2 class="step-title" style="font-size:20px;">2D Plattegrond</h2>
+                    <p class="step-sub">Stel je verdieping stap voor stap samen op schaal.</p>
+                  </div>
+                  ${
+                    activeFloor
+                      ? `<p class="mg-summary-line">
+                          ${fpRoomCount} ${fpRoomCount === 1 ? "kamer" : "kamers"} · ${fpOpeningCount} ${fpOpeningCount === 1 ? "opening" : "openingen"} · ${fpDevCount} ${fpDevCount === 1 ? "apparaat" : "apparaten"} · <span data-fp-save-status data-state="${this._escapeHtml(this._fpSaveState)}">${this._escapeHtml(this._getFpSaveStatusText())}</span>
+                        </p>`
+                      : ""
+                  }
+                </div>
+                ${
+                  activeFloor
+                    ? `<div class="mg-stepper-wrap">
+                        <nav class="mg-stepper" aria-label="Plattegrond stappenplan">
+                          ${fpSteps
+                            .map((fs) => {
+                              const isAct = fpStep === fs.num;
+                              return `
+                                <button type="button" class="mg-step-btn ${isAct ? "active" : ""} ${fs.done && !isAct ? "done" : ""}" data-fp-step="${fs.num}" ${isAct ? 'aria-current="step"' : ""}>
+                                  <span class="mg-step-num">${fs.done && !isAct ? "✓" : fs.num}</span>
+                                  <span class="mg-step-text">
+                                    <span class="mg-step-label">${fs.label}</span>
+                                    <span class="mg-step-sub">${this._escapeHtml(fs.sub)}</span>
+                                  </span>
+                                </button>`;
+                            })
+                            .join("")}
+                        </nav>
+                        <div class="mg-progress-track" aria-hidden="true">
+                          <div class="mg-progress-fill" style="transform:scaleX(${fpStep / 4});"></div>
+                        </div>
+                      </div>`
+                    : ""
+                }
+              </div>
+
+              <div class="fp-topbar fp-topbar-clean" role="toolbar" aria-label="Plattegrond werkbalk">
                 <div class="fp-topbar-left">
                   ${
                     this._floorplans.length > 0
@@ -3569,7 +4381,7 @@ class HomeContextPanel extends HTMLElement {
                           ${this._floorplans
                             .map((f) => {
                               const fd = this._getFloorDims(f);
-                              return `<option value="${this._escapeHtml(f.id)}" ${activeFloor?.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)} (${fd.width_m}×${fd.depth_m}m)</option>`;
+                              return `<option value="${this._escapeHtml(f.id)}" ${activeFloor?.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)} · ${fd.width_m}×${fd.depth_m}m</option>`;
                             })
                             .join("")}
                         </select>`
@@ -3580,14 +4392,28 @@ class HomeContextPanel extends HTMLElement {
                   ${
                     activeFloor
                       ? `<span class="fp-tb-sep" aria-hidden="true"></span>
-                        <div class="fp-seg" role="group" aria-label="Bewerkingsmodus">
-                          <button type="button" class="fp-seg-btn ${this._editorMode === "rooms" && !this._fpPanMode ? "active" : ""}" data-editor-mode="rooms">Kamers</button>
-                          <button type="button" class="fp-seg-btn fp-desktop-only ${this._editorMode === "draw" && !this._fpPanMode ? "active" : ""}" data-editor-mode="draw">Tekenen</button>
-                          <button type="button" class="fp-seg-btn fp-desktop-only ${this._editorMode === "openings" && !this._fpPanMode ? "active" : ""}" data-editor-mode="openings">Deur/Raam</button>
-                          <button type="button" class="fp-seg-btn ${this._editorMode === "devices" && !this._fpPanMode ? "active" : ""}" data-editor-mode="devices">Apparaten</button>
-                          <button type="button" class="fp-seg-btn fp-desktop-only ${this._editorMode === "select" && !this._fpPanMode ? "active" : ""}" data-editor-mode="select">Select</button>
-                          <button type="button" class="fp-seg-btn ${this._editorMode === "locked" && !this._fpPanMode ? "active" : ""}" data-editor-mode="locked">Slot</button>
-                        </div>`
+                        ${
+                          fpStep === 1
+                            ? `<button type="button" class="btn-primary" id="addRoomBtn" style="padding:6px 12px;font-size:12px;">+ Kamer toevoegen</button>
+                               <button type="button" class="fp-tb-btn fp-desktop-only ${this._editorMode === "draw" && !this._fpPanMode ? "is-open" : ""}" data-editor-mode="${this._editorMode === "draw" ? "rooms" : "draw"}">Tekenen</button>
+                               <div class="fp-seg fp-desktop-only" role="group" aria-label="Prompt export en import">
+                                 <button type="button" class="fp-seg-btn ${this._fpQuickPromptCopied ? "active" : ""}" id="fpQuickExportPromptBtn" title="Kopieer de volledige plattegrond als prompt voor je LLM">${this._fpQuickPromptCopied ? "Gekopieerd" : "Prompt"}</button>
+                                 <button type="button" class="fp-seg-btn" id="fpAiLayoutBtn" title="Plak een JSON-antwoord van een LLM om de plattegrond bij te werken">Import</button>
+                               </div>`
+                            : fpStep === 2
+                              ? `<div class="fp-seg" role="group" aria-label="Type opening">
+                                   <button type="button" class="fp-seg-btn ${this._fpOpeningKind === "door" ? "active" : ""}" data-opening-kind="door">Deur</button>
+                                   <button type="button" class="fp-seg-btn ${this._fpOpeningKind === "window" ? "active" : ""}" data-opening-kind="window">Raam</button>
+                                 </div>
+                                 <span class="meta">Klik op een muur om een ${this._fpOpeningKind === "door" ? "deur" : "raam"} te plaatsen.</span>`
+                              : fpStep === 3
+                                ? `<span class="meta">Kies een apparaat rechts en tik op de kaart om te plaatsen.</span>`
+                                : `<div class="fp-seg" role="group" aria-label="Overzicht modus">
+                                     <button type="button" class="fp-seg-btn ${this._editorMode === "select" ? "active" : ""}" data-editor-mode="select">Selecteren</button>
+                                     <button type="button" class="fp-seg-btn ${this._editorMode === "locked" ? "active" : ""}" data-editor-mode="locked">Vergrendeld</button>
+                                   </div>
+                                   <span class="meta mobile-hide">${this._editorMode === "select" ? "Selecteer apparaten om direct mee te nemen naar Context Studio." : "Alleen bekijken — niets verschuift per ongeluk."}</span>`
+                        }`
                       : ""
                   }
                 </div>
@@ -3598,8 +4424,6 @@ class HomeContextPanel extends HTMLElement {
                         <div class="fp-desktop-only" style="display:inline-flex;align-items:center;gap:4px;">
                           <button type="button" class="fp-tb-btn fp-tb-icon" id="fpUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
                           <button type="button" class="fp-tb-btn fp-tb-icon" id="fpRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
-                          <button type="button" class="fp-tb-btn" id="fpAiLayoutBtn" title="Kamers beschrijven en via LLM genereren">AI Kamers</button>
-                          <button type="button" class="fp-tb-btn" id="addRoomBtn">+ Kamer</button>
                         </div>
 
                         <div class="fp-menu-anchor">
@@ -3703,7 +4527,6 @@ class HomeContextPanel extends HTMLElement {
                           }
                         </div>
 
-                        <span class="fp-save-status fp-desktop-only" data-fp-save-status data-state="${this._escapeHtml(this._fpSaveState)}">${this._escapeHtml(this._getFpSaveStatusText())}</span>
                         <button type="button" class="fp-tb-btn fp-tb-icon fp-desktop-only" id="toggleFpFullscreenBtn" title="Volledig scherm" aria-label="Volledig scherm">
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
                         </button>
@@ -3996,10 +4819,10 @@ class HomeContextPanel extends HTMLElement {
                             ? (() => {
                                 const pts = this._getRoomPolyPoints(room);
                                 const dots = pts
-                                  .map(
-                                    (pt, idx) =>
-                                      `<div class="fp-vertex-handle" data-vertex-room="${this._escapeHtml(room.id)}" data-vertex-idx="${idx}" style="left:${pt.x}%;top:${pt.y}%;" title="Sleep hoekpunt (dubbelklik om te verwijderen)"></div>`
-                                  )
+                                  .map((pt, idx) => {
+                                    const isPtSel = this._fpSelectedVertexIdx === idx;
+                                    return `<div class="fp-vertex-handle ${isPtSel ? "is-selected" : ""}" data-vertex-room="${this._escapeHtml(room.id)}" data-vertex-idx="${idx}" style="left:${pt.x}%;top:${pt.y}%;" title="Selecteer of sleep punt (dubbelklik of Delete om te verwijderen)"></div>`;
+                                  })
                                   .join("");
                                 const mids = pts
                                   .map((pt, idx) => {
@@ -4230,31 +5053,58 @@ class HomeContextPanel extends HTMLElement {
                               </button>
                               ${
                                 this._fpRoomMoreOpen
-                                  ? `<div class="fp-collapse-body">
-                                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                                        <span class="meta" style="font-weight:600;">Vorm</span>
-                                        <button type="button" class="chip-btn ${this._fpEditVerticesRoomId === selectedRoom.id ? "soft-active" : ""}" id="toggleEditVerticesBtn" ${selectedRoom.locked ? "disabled" : ""} style="padding:3px 8px;font-size:10.5px;">
-                                          ${this._fpEditVerticesRoomId === selectedRoom.id ? "Klaar met hoeken" : "Hoekpunten"}
-                                        </button>
-                                      </div>
-                                      <div class="chip-row" style="gap:4px;">
-                                        ${this._getRoomShapePresets()
-                                          .map(
-                                            (preset) =>
-                                              `<button type="button" class="chip-btn" data-shape-preset="${preset.id}" ${selectedRoom.locked ? "disabled" : ""} style="padding:3px 7px;font-size:10.5px;">${this._escapeHtml(preset.label)}</button>`
-                                          )
-                                          .join("")}
-                                      </div>
-                                      <span class="meta" style="font-weight:600;margin-top:4px;">Vloertextuur</span>
-                                      <div class="chip-row" style="gap:4px;">
-                                        ${this._getFloorTextureOptions()
-                                          .map((opt) => {
-                                            const isAct = (selectedRoom.floor_texture || "none") === opt.id;
-                                            return `<button type="button" class="chip-btn ${isAct ? "soft-active" : ""}" data-floor-tex="${opt.id}" style="padding:3px 7px;font-size:10.5px;">${this._escapeHtml(opt.label)}</button>`;
-                                          })
-                                          .join("")}
-                                      </div>
-                                    </div>`
+                                  ? (() => {
+                                      const isEditingVerts = this._fpEditVerticesRoomId === selectedRoom.id;
+                                      const pts = this._getRoomPolyPoints(selectedRoom);
+                                      const hasCustomShape = Array.isArray(selectedRoom.points) && selectedRoom.points.length >= 3;
+                                      const selPt =
+                                        isEditingVerts &&
+                                        this._fpSelectedVertexIdx !== null &&
+                                        pts[this._fpSelectedVertexIdx]
+                                          ? pts[this._fpSelectedVertexIdx]
+                                          : null;
+                                      return `<div class="fp-collapse-body">
+                                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                                            <span class="meta" style="font-weight:600;">Vorm &amp; pad</span>
+                                            ${
+                                              hasCustomShape
+                                                ? `<button type="button" class="link-quiet" id="fpResetRectBtn" ${selectedRoom.locked ? "disabled" : ""} style="font-size:10.5px;">Maak rechthoek</button>`
+                                                : ""
+                                            }
+                                          </div>
+                                          <button type="button" class="chip-btn ${isEditingVerts ? "soft-active" : ""}" id="toggleEditVerticesBtn" ${selectedRoom.locked ? "disabled" : ""} style="width:100%;justify-content:center;padding:6px 10px;font-size:11px;">
+                                            ${isEditingVerts ? "Klaar met punten" : "Punten bewerken"}
+                                          </button>
+                                          ${
+                                            isEditingVerts
+                                              ? `<span class="meta" style="font-size:10.5px;line-height:1.4;">Klik op + op een wand om een punt toe te voegen, sleep om te vormen of gebruik de pijltjestoetsen.</span>`
+                                              : ""
+                                          }
+                                          ${
+                                            selPt
+                                              ? `<div style="border:1px solid var(--hc-border);border-radius:8px;padding:7px;display:flex;flex-direction:column;gap:6px;background:var(--hc-surface-soft);">
+                                                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                                                    <span style="font-size:10.5px;font-weight:600;">Punt ${this._fpSelectedVertexIdx + 1} van ${pts.length}</span>
+                                                    <button type="button" class="link-quiet" id="fpDeletePtBtn" ${pts.length <= 3 || selectedRoom.locked ? "disabled" : ""} style="font-size:10.5px;color:#e11d48;">Verwijder punt</button>
+                                                  </div>
+                                                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:10.5px;">
+                                                    <label>X (${dims.unit})<input type="number" id="fpPtXInput" ${selectedRoom.locked ? "disabled" : ""} step="${dims.unit === "cm" ? 10 : 0.1}" value="${this._pctToPhys(selPt.x, dims.width_m, dims.unit)}" /></label>
+                                                    <label>Y (${dims.unit})<input type="number" id="fpPtYInput" ${selectedRoom.locked ? "disabled" : ""} step="${dims.unit === "cm" ? 10 : 0.1}" value="${this._pctToPhys(selPt.y, dims.depth_m, dims.unit)}" /></label>
+                                                  </div>
+                                                </div>`
+                                              : ""
+                                          }
+                                          <span class="meta" style="font-weight:600;margin-top:4px;">Vloertextuur</span>
+                                          <div class="chip-row" style="gap:4px;">
+                                            ${this._getFloorTextureOptions()
+                                              .map((opt) => {
+                                                const isAct = (selectedRoom.floor_texture || "none") === opt.id;
+                                                return `<button type="button" class="chip-btn ${isAct ? "soft-active" : ""}" data-floor-tex="${opt.id}" style="padding:3px 7px;font-size:10.5px;">${this._escapeHtml(opt.label)}</button>`;
+                                              })
+                                              .join("")}
+                                          </div>
+                                        </div>`;
+                                    })()
                                   : ""
                               }
                             </div>`
@@ -4406,8 +5256,72 @@ class HomeContextPanel extends HTMLElement {
           }`;
               })()
         }
+        ${
+          !this._fpFullscreen && activeFloor
+            ? `<div class="mg-footer" style="margin-top:6px;">
+                <button type="button" class="link-quiet" data-fp-step="${Math.max(1, fpStep - 1)}" ${fpStep === 1 ? "disabled" : ""}>← Terug</button>
+                <div style="margin-left:auto;">
+                  ${
+                    fpStep < 4
+                      ? `<button type="button" class="btn-primary" data-fp-step="${fpStep + 1}">${
+                          fpStep === 1
+                            ? "Verder naar openingen →"
+                            : fpStep === 2
+                              ? "Verder naar apparaten →"
+                              : "Bekijk overzicht →"
+                        }</button>`
+                      : `<button type="button" class="btn-primary" id="fpFooterToStudioBtn">Naar Context Studio →</button>`
+                  }
+                </div>
+              </div>`
+            : ""
+        }
       </section>
       ${this._renderAiModalHtml(activeFloor)}
+      ${this._renderRoomPresetModalHtml(activeFloor)}
+    `;
+  }
+
+  _renderRoomPresetModalHtml(activeFloor) {
+    if (!this._fpRoomPresetModalOpen || !activeFloor) return "";
+    const presets = [
+      { id: "rect", label: "Rechthoek", desc: "Standaard blok", pts: "12,16 88,16 88,84 12,84" },
+      { id: "l_br", label: "L-vorm", desc: "Hoek rechtsboven uit", pts: "12,14 56,14 56,48 88,48 88,86 12,86" },
+      { id: "l_bl", label: "L-vorm links", desc: "Hoek linksboven uit", pts: "44,14 88,14 88,86 12,86 12,48 44,48" },
+      { id: "l_tr", label: "L-vorm onder", desc: "Hoek rechtsonder uit", pts: "12,14 88,14 88,52 56,52 56,86 12,86" },
+      { id: "u_top", label: "U-vorm", desc: "Inham bovenin", pts: "12,14 35,14 35,54 65,54 65,14 88,14 88,86 12,86" },
+      { id: "t_top", label: "T-vorm", desc: "Brede voorzijde", pts: "12,14 88,14 88,48 66,48 66,86 34,86 34,48 12,48" },
+    ];
+    return `
+      <div class="fp-ai-backdrop hc-fs-enter" id="fpPresetBackdrop" role="dialog" aria-modal="true" aria-labelledby="fpPresetModalTitle">
+        <div class="fp-ai-dialog" style="max-width:520px;">
+          <div class="fp-ai-head">
+            <div>
+              <h3 id="fpPresetModalTitle" class="fp-ai-title">Nieuwe kamer toevoegen</h3>
+              <p class="fp-ai-sub">Kies een basisvorm. Daarna kun je op elke wand extra punten toevoegen of verplaatsen.</p>
+            </div>
+            <button type="button" class="fp-fs-btn fp-fs-icon" id="fpPresetCloseBtn" aria-label="Sluit venster">✕</button>
+          </div>
+          <div class="fp-preset-grid">
+            ${presets
+              .map(
+                (p) => `
+                  <button type="button" class="fp-preset-card" data-room-preset="${p.id}">
+                    <svg viewBox="0 0 100 100" width="52" height="52" aria-hidden="true">
+                      <polygon points="${p.pts}" fill="rgba(2,132,199,0.14)" stroke="var(--hc-accent, #0284c7)" stroke-width="3.5" stroke-linejoin="round" />
+                    </svg>
+                    <span class="fp-preset-label">${this._escapeHtml(p.label)}</span>
+                    <span class="fp-preset-desc">${this._escapeHtml(p.desc)}</span>
+                  </button>`
+              )
+              .join("")}
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--hc-border);padding-top:12px;font-size:12px;">
+            <button type="button" class="link-quiet" id="fpPresetDrawBtn">Of teken zelf een blok op het raster</button>
+            <button type="button" class="link-quiet" id="fpPresetAiBtn" style="color:var(--hc-accent, #0284c7);font-weight:600;">Laten maken met AI</button>
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -4420,10 +5334,12 @@ class HomeContextPanel extends HTMLElement {
             `${p.name} (${p.widthM}×${p.depthM}m${p.isPolygon ? ", vorm" : ""}${p.linkedAreaName ? ` → ${p.linkedAreaName}` : ""})`
         )
         .join(" · ");
+      const devPart = parsed.hasDevicesField ? `, ${parsed.devices.length} apparaat(en)` : "";
+      const furnPart = parsed.hasFurnitureField ? `, ${parsed.furniture.length} meubel(s)` : "";
       return `
         <div class="fp-ai-preview ok">
           <div style="font-weight:600;margin-bottom:2px;">
-            ${parsed.rooms.length} kamer(s) en ${parsed.openings.length} opening(en) herkend · ${parsed.floorWidthM} × ${parsed.floorDepthM} m
+            ${parsed.rooms.length} kamer(s), ${parsed.openings.length} opening(en)${devPart}${furnPart} herkend · ${parsed.floorWidthM} × ${parsed.floorDepthM} m
           </div>
           <div style="font-size:11px;opacity:0.9;">${this._escapeHtml(itemsText)}</div>
         </div>
@@ -4435,31 +5351,57 @@ class HomeContextPanel extends HTMLElement {
   _renderAiModalHtml(activeFloor) {
     if (!this._fpAiModalOpen || !activeFloor) return "";
     const dims = this._getFloorDims(activeFloor);
+    const hasRooms = (activeFloor.rooms || []).length > 0;
     const parsed = this._fpAiJsonInput.trim()
       ? this._parseFloorplanLayoutJson(this._fpAiJsonInput, activeFloor)
       : null;
+    const previewPrompt = this._fpShowPromptPreview
+      ? this._buildFloorplanLayoutPrompt(this._fpAiDescription, activeFloor)
+      : "";
 
     return `
       <div class="fp-ai-backdrop hc-fs-enter" id="fpAiBackdrop" role="dialog" aria-modal="true" aria-labelledby="fpAiModalTitle">
         <div class="fp-ai-dialog">
           <div class="fp-ai-head">
             <div>
-              <h3 id="fpAiModalTitle" class="fp-ai-title">Kamers genereren met een LLM (${this._escapeHtml(activeFloor.name)})</h3>
-              <p class="fp-ai-sub">Beschrijf je kamers en maten in gewone taal, kopieer de prompt naar ChatGPT of Gemini en plak de JSON-code terug.</p>
+              <h3 id="fpAiModalTitle" class="fp-ai-title">${
+                hasRooms
+                  ? `Plattegrond exporteren &amp; importeren (${this._escapeHtml(activeFloor.name)})`
+                  : `Kamers genereren met een LLM (${this._escapeHtml(activeFloor.name)})`
+              }</h3>
+              <p class="fp-ai-sub">${
+                hasRooms
+                  ? "Kopieer de volledige huidige plattegrond met instructies voor je LLM, laat aanpassingen doen en plak de nieuwe JSON terug."
+                  : "Beschrijf je kamers en maten in gewone taal, kopieer de prompt naar ChatGPT of Gemini en plak de JSON-code terug."
+              }</p>
             </div>
             <button type="button" class="fp-fs-btn fp-fs-icon" id="fpAiCloseBtn" aria-label="Sluit venster">✕</button>
           </div>
 
           <div class="fp-ai-section">
             <div class="fp-ai-row">
-              <label for="fpAiDescInput" class="fp-ai-label">1. Hoe ziet je verdieping eruit?</label>
-              <button type="button" class="fp-ai-link" id="fpAiExampleBtn">Vul voorbeeld in</button>
+              <label for="fpAiDescInput" class="fp-ai-label">${
+                hasRooms ? "1. Wat wil je aanpassen? (optioneel)" : "1. Hoe ziet je verdieping eruit?"
+              }</label>
+              <div style="display:flex;gap:12px;align-items:center;">
+                <button type="button" class="link-quiet" id="fpAiTogglePromptBtn">${this._fpShowPromptPreview ? "Verberg prompt" : "Bekijk prompt"}</button>
+                <button type="button" class="fp-ai-link" id="fpAiExampleBtn">Vul voorbeeld in</button>
+              </div>
             </div>
-            <textarea id="fpAiDescInput" rows="3" class="fp-ai-textarea" placeholder="Bijv.: Begane grond 10 bij 8 meter. Links een L-vormige woonkamer (6x8m), rechts achter de keuken (4x4.5m) en rechts voor de hal (4x3.5m).">${this._escapeHtml(this._fpAiDescription)}</textarea>
+            <textarea id="fpAiDescInput" rows="2" class="fp-ai-textarea" placeholder="${
+              hasRooms
+                ? "Bijv.: Maak de keuken 1 meter breder, verplaats de bank en voeg een deur toe tussen hal en woonkamer."
+                : "Bijv.: Begane grond 10 bij 8 meter. Links een L-vormige woonkamer (6x8m), rechts achter de keuken (4x4.5m) en rechts voor de hal (4x3.5m)."
+            }">${this._escapeHtml(this._fpAiDescription)}</textarea>
+            ${
+              this._fpShowPromptPreview
+                ? `<textarea readonly rows="8" id="fpAiFullPromptText" class="fp-ai-textarea mono" style="font-size:11px;margin-top:6px;">${this._escapeHtml(previewPrompt)}</textarea>`
+                : ""
+            }
             <div class="fp-ai-row" style="margin-top:4px;">
-              <span class="meta">Schaal: ${dims.width_m} × ${dims.depth_m} m · ${(this._areas || []).length} HA-ruimtes meegestuurd</span>
+              <span class="meta">${dims.width_m} × ${dims.depth_m} m · ${(activeFloor.rooms || []).length} kamers · ${(activeFloor.openings || []).length} openingen · ${(activeFloor.devices || []).length} apparaten · ${(this._areas || []).length} HA-ruimtes</span>
               <button type="button" class="btn-secondary ${this._fpAiCopied ? "btn-copied" : ""}" id="fpAiCopyPromptBtn">
-                ${this._fpAiCopied ? "Prompt gekopieerd!" : "Kopieer prompt voor LLM"}
+                ${this._fpAiCopied ? "Prompt gekopieerd!" : "Kopieer volledige prompt"}
               </button>
             </div>
           </div>
@@ -4472,16 +5414,18 @@ class HomeContextPanel extends HTMLElement {
 
           <div class="fp-ai-foot">
             ${
-              (activeFloor.rooms || []).length > 0
+              hasRooms
                 ? `<div class="fp-ai-seg" role="group" aria-label="Invoegmodus">
+                    <button type="button" class="fp-ai-seg-btn ${this._fpAiApplyMode === "replace" ? "active" : ""}" data-ai-apply-mode="replace">Vervang plattegrond</button>
                     <button type="button" class="fp-ai-seg-btn ${this._fpAiApplyMode === "append" ? "active" : ""}" data-ai-apply-mode="append">Toevoegen</button>
-                    <button type="button" class="fp-ai-seg-btn ${this._fpAiApplyMode === "replace" ? "active" : ""}" data-ai-apply-mode="replace">Vervang kamers</button>
                   </div>`
                 : `<span></span>`
             }
             <div style="display:flex;gap:8px;margin-left:auto;">
               <button type="button" class="btn-secondary" id="fpAiCancelBtn">Annuleren</button>
-              <button type="button" class="btn-primary" id="fpAiApplyBtn" ${!parsed?.ok ? "disabled" : ""}>Maak kamers</button>
+              <button type="button" class="btn-primary" id="fpAiApplyBtn" ${!parsed?.ok ? "disabled" : ""}>${
+                hasRooms && this._fpAiApplyMode === "replace" ? "Importeer aanpassingen" : "Maak kamers"
+              }</button>
             </div>
           </div>
         </div>
@@ -5868,6 +6812,758 @@ class HomeContextPanel extends HTMLElement {
           border-bottom: 0;
           padding-bottom: 0;
         }
+        /* Premium 4-step Beheer Wizard */
+        @keyframes hcWizEnterFwd {
+          from { opacity: 0; transform: translateX(14px); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+        @keyframes hcWizEnterBack {
+          from { opacity: 0; transform: translateX(-14px); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+        .hc-wiz-enter-fwd {
+          animation: hcWizEnterFwd 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        .hc-wiz-enter-back {
+          animation: hcWizEnterBack 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        .mg-shell {
+          max-width: 900px;
+          margin: 0 auto;
+          display: flex;
+          flex-direction: column;
+          gap: 20px;
+          padding: 4px 0 18px;
+        }
+        .mg-top-row {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 8px 16px;
+        }
+        .mg-summary-line {
+          margin: 0;
+          font-size: 12px;
+          color: var(--secondary-text-color, #64748b);
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+        }
+        .mg-stepper-wrap {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .mg-stepper {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+          overflow-x: auto;
+          scrollbar-width: none;
+        }
+        .mg-stepper::-webkit-scrollbar { display: none; }
+        @media (max-width: 680px) {
+          .mg-stepper {
+            grid-auto-flow: column;
+            grid-template-columns: none;
+            grid-auto-columns: minmax(140px, 1fr);
+          }
+        }
+        .mg-step-btn {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          min-height: 48px;
+          padding: 8px 12px;
+          border-radius: 12px;
+          border: 0;
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          text-align: left;
+          cursor: pointer;
+          transition: background-color 0.16s ease, color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .mg-step-btn:hover {
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 5%, transparent);
+          color: var(--primary-text-color, #0f172a);
+        }
+        .mg-step-btn.active {
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 8%, transparent);
+          color: var(--primary-text-color, #0f172a);
+        }
+        .mg-step-btn:active { transform: scale(0.98); }
+        .mg-step-num {
+          width: 24px;
+          height: 24px;
+          border-radius: 999px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 11.5px;
+          font-weight: 700;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 10%, transparent);
+          color: var(--secondary-text-color, #64748b);
+          transition: background-color 0.18s ease, color 0.18s ease;
+        }
+        .mg-step-btn.active .mg-step-num {
+          background: var(--hc-accent, #0284c7);
+          color: #fff;
+        }
+        .mg-step-btn.done .mg-step-num {
+          background: #059669;
+          color: #fff;
+        }
+        .mg-step-text {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+        }
+        .mg-step-label {
+          font-size: 12.5px;
+          font-weight: 600;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .mg-step-sub {
+          font-size: 11px;
+          opacity: 0.78;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .mg-progress-track {
+          height: 2px;
+          width: 100%;
+          border-radius: 999px;
+          overflow: hidden;
+          background: var(--hc-border);
+        }
+        .mg-progress-fill {
+          height: 100%;
+          width: 100%;
+          background: var(--hc-accent, #0284c7);
+          transform-origin: left center;
+          transition: transform 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .mg-stage {
+          min-height: 360px;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          gap: 28px;
+          padding-top: 6px;
+        }
+        .mg-step-body {
+          display: flex;
+          flex-direction: column;
+          gap: 20px;
+        }
+        .mg-head-row {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .mg-heading {
+          margin: 0;
+          font-size: 18px;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+        }
+        .mg-sub {
+          margin: 4px 0 0;
+          font-size: 13px;
+          color: var(--secondary-text-color, #64748b);
+          max-width: 66ch;
+        }
+        .mg-cat-grid {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 10px;
+        }
+        @media (max-width: 600px) {
+          .mg-cat-grid { grid-template-columns: 1fr; }
+        }
+        .mg-cat-card {
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+          padding: 15px 16px;
+          border-radius: 12px;
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          text-align: left;
+          cursor: pointer;
+          transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .mg-cat-card:hover {
+          border-color: color-mix(in srgb, var(--primary-text-color, #0f172a) 28%, transparent);
+          transform: translateY(-1px);
+        }
+        .mg-cat-card.active {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 10%, transparent);
+        }
+        .mg-cat-title { font-size: 14px; font-weight: 600; }
+        .mg-cat-sub { font-size: 12px; color: var(--secondary-text-color, #64748b); font-variant-numeric: tabular-nums; }
+        .mg-list-block, .mg-sub-block {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .mg-list-block, .mg-divider-top {
+          border-top: 1px solid var(--hc-border);
+          padding-top: 18px;
+        }
+        .mg-list-head {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .mg-list-title {
+          font-size: 12.5px;
+          font-weight: 600;
+          margin: 0;
+        }
+        .mg-rows {
+          display: flex;
+          flex-direction: column;
+        }
+        .mg-border-y {
+          border-top: 1px solid var(--hc-border);
+          border-bottom: 1px solid var(--hc-border);
+        }
+        .mg-scroll-list { max-height: 240px; overflow-y: auto; }
+        .mg-scroll-list-tall { max-height: 390px; overflow-y: auto; }
+        .mg-row {
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 14px;
+          padding: 10px 0;
+          border-bottom: 1px solid var(--hc-border);
+        }
+        .mg-row:last-child { border-bottom: 0; }
+        .mg-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+        .mg-row-name { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .mg-row-desc { font-size: 12px; color: var(--secondary-text-color, #64748b); }
+        .mg-row-desc.missing { font-style: italic; opacity: 0.72; }
+        .mg-row-status { font-size: 11.5px; font-weight: 600; color: var(--secondary-text-color, #64748b); white-space: nowrap; flex-shrink: 0; }
+        .mg-row-status.done { color: #059669; }
+        .mg-textarea {
+          width: 100%;
+          box-sizing: border-box;
+          border-radius: 12px;
+          border: 1px solid var(--hc-border);
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 4%, transparent);
+          padding: 10px 12px;
+          font-size: 12px;
+          color: inherit;
+        }
+        .mg-dashed-box {
+          border: 1px dashed var(--hc-border);
+          border-radius: 12px;
+          padding: 24px 16px;
+          text-align: center;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 10px;
+        }
+        .mg-empty-inline {
+          margin: 0;
+          font-size: 13px;
+          color: var(--secondary-text-color, #64748b);
+        }
+        .mg-switch-row {
+          position: relative;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px;
+          padding: 15px 0;
+          border-bottom: 1px solid var(--hc-border);
+          cursor: pointer;
+        }
+        .mg-switch-row:last-child { border-bottom: 0; }
+        .mg-switch-input {
+          position: absolute;
+          opacity: 0;
+          width: 1px;
+          height: 1px;
+        }
+        .mg-switch-track {
+          position: relative;
+          width: 42px;
+          height: 24px;
+          border-radius: 999px;
+          flex-shrink: 0;
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 22%, transparent);
+          transition: background-color 0.18s ease;
+        }
+        .mg-switch-thumb {
+          position: absolute;
+          top: 3px;
+          left: 3px;
+          width: 18px;
+          height: 18px;
+          border-radius: 999px;
+          background: #fff;
+          box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+          transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .mg-switch-input:checked + .mg-switch-track {
+          background: var(--hc-accent, #0284c7);
+        }
+        .mg-switch-input:checked + .mg-switch-track .mg-switch-thumb {
+          transform: translateX(18px);
+        }
+        .mg-switch-input:focus-visible + .mg-switch-track {
+          outline: 2px solid var(--hc-accent, #0284c7);
+          outline-offset: 2px;
+        }
+        .mg-card-grid {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+        }
+        @media (max-width: 680px) {
+          .mg-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        .mg-card-btn {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 10px 12px;
+          border-radius: 10px;
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          font-size: 12.5px;
+          font-weight: 500;
+          cursor: pointer;
+          text-align: left;
+          transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .mg-card-btn:hover { border-color: color-mix(in srgb, var(--primary-text-color, #0f172a) 28%, transparent); }
+        .mg-card-btn.active {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 10%, transparent);
+          font-weight: 600;
+        }
+        .mg-search {
+          width: 220px;
+          max-width: 100%;
+          box-sizing: border-box;
+        }
+        .mg-saved-row {
+          padding: 13px 0;
+          border-bottom: 1px solid var(--hc-border);
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .mg-saved-row:last-child { border-bottom: 0; }
+        .mg-saved-top {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .mg-code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 12px;
+          font-weight: 600;
+        }
+        .mg-saved-text {
+          margin: 0;
+          font-size: 12.5px;
+          line-height: 1.45;
+          color: var(--secondary-text-color, #64748b);
+        }
+        .mg-footer {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          border-top: 1px solid var(--hc-border);
+          padding-top: 14px;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .hc-wiz-enter-fwd, .hc-wiz-enter-back { animation: none !important; }
+          .mg-progress-fill, .mg-switch-track, .mg-switch-thumb, .mg-step-btn, .mg-cat-card, .mg-card-btn, .cs-preset-card, .cs-item-row, .cs-source-row, .cs-switch-pill, .cs-switch-knob, .start-shortcut-card, .start-shortcut-icon, .start-shortcut-arrow { transition: none !important; }
+        }
+        /* Calm Start / Intro screen */
+        .start-shell {
+          max-width: 900px;
+          margin: 0 auto;
+          display: flex;
+          flex-direction: column;
+          gap: 44px;
+          padding: 20px 0 28px;
+        }
+        .start-hero {
+          display: flex;
+          flex-direction: column;
+          gap: 20px;
+        }
+        .start-hero-copy {
+          max-width: 680px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .start-title {
+          margin: 0;
+          font-size: clamp(24px, 3vw, 32px);
+          font-weight: 600;
+          letter-spacing: -0.02em;
+          line-height: 1.18;
+          text-wrap: balance;
+        }
+        .start-lead {
+          margin: 0;
+          font-size: 15px;
+          line-height: 1.6;
+          color: var(--secondary-text-color, #64748b);
+        }
+        .start-hero-actions {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 14px 18px;
+        }
+        .start-cta {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          padding: 10px 18px;
+        }
+        .start-text-link {
+          border: 0;
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          font-size: 13.5px;
+          font-weight: 500;
+          cursor: pointer;
+          padding: 6px 2px;
+        }
+        .start-text-link:hover {
+          color: var(--primary-text-color, #0f172a);
+          text-decoration: underline;
+          text-underline-offset: 4px;
+        }
+        .start-section {
+          border-top: 1px solid var(--hc-border);
+          padding-top: 30px;
+          display: flex;
+          flex-direction: column;
+          gap: 18px;
+        }
+        .start-section-plain {
+          display: flex;
+          flex-direction: column;
+          gap: 16px;
+        }
+        .start-section-head {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .start-h2 {
+          margin: 0;
+          font-size: 16px;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+        }
+        .start-sub {
+          margin: 0;
+          font-size: 13.5px;
+          color: var(--secondary-text-color, #64748b);
+        }
+        .start-order-list {
+          border-top: 1px solid var(--hc-border);
+          border-bottom: 1px solid var(--hc-border);
+          display: flex;
+          flex-direction: column;
+        }
+        .start-order-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px 24px;
+          padding: 16px 0;
+          border-bottom: 1px solid var(--hc-border);
+        }
+        .start-order-row:last-child { border-bottom: 0; }
+        .start-order-left {
+          display: flex;
+          align-items: flex-start;
+          gap: 16px;
+          min-width: 0;
+          flex: 1;
+        }
+        .start-order-num {
+          font-size: 12px;
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+          color: var(--secondary-text-color, #64748b);
+          opacity: 0.72;
+          padding-top: 2px;
+          flex-shrink: 0;
+        }
+        .start-order-copy {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+        }
+        .start-order-title {
+          margin: 0;
+          font-size: 14px;
+          font-weight: 600;
+        }
+        .start-order-desc {
+          margin: 0;
+          font-size: 12.5px;
+          line-height: 1.5;
+          color: var(--secondary-text-color, #64748b);
+          max-width: 58ch;
+        }
+        .start-order-right {
+          display: flex;
+          flex-direction: column;
+          align-items: flex-end;
+          gap: 4px;
+          flex-shrink: 0;
+        }
+        .start-order-meta {
+          font-size: 11.5px;
+          color: var(--secondary-text-color, #64748b);
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+        }
+        .start-inline-link {
+          border: 0;
+          background: transparent;
+          color: var(--hc-accent, #0284c7);
+          font-size: 12.5px;
+          font-weight: 600;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          cursor: pointer;
+          padding: 2px 0;
+          white-space: nowrap;
+        }
+        .start-inline-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+        @media (max-width: 680px) {
+          .start-order-row { flex-direction: column; align-items: stretch; gap: 10px; }
+          .start-order-right { flex-direction: row; align-items: center; justify-content: space-between; padding-left: 30px; }
+        }
+        .start-shortcut-grid {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px;
+        }
+        @media (max-width: 640px) {
+          .start-shortcut-grid { grid-template-columns: 1fr; }
+        }
+        .start-shortcut-card {
+          display: flex;
+          align-items: flex-start;
+          gap: 12px;
+          padding: 14px 16px;
+          border-radius: 12px;
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          text-align: left;
+          cursor: pointer;
+          transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .start-shortcut-card:hover {
+          border-color: color-mix(in srgb, var(--hc-accent, #0284c7) 48%, transparent);
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 3%, transparent);
+        }
+        .start-shortcut-card:active { transform: scale(0.99); }
+        .start-shortcut-icon {
+          width: 32px;
+          height: 32px;
+          border-radius: 9px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 7%, transparent);
+          color: var(--secondary-text-color, #64748b);
+          transition: color 0.16s ease;
+        }
+        .start-shortcut-card:hover .start-shortcut-icon { color: var(--hc-accent, #0284c7); }
+        .start-shortcut-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+        .start-shortcut-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .start-shortcut-title { font-size: 13.5px; font-weight: 600; }
+        .start-shortcut-arrow { color: var(--secondary-text-color, #64748b); opacity: 0.7; transition: transform 0.16s ease, color 0.16s ease; }
+        .start-shortcut-card:hover .start-shortcut-arrow { color: var(--hc-accent, #0284c7); transform: translateX(2px); opacity: 1; }
+        .start-shortcut-desc { margin: 0; font-size: 12px; line-height: 1.45; color: var(--secondary-text-color, #64748b); }
+        .start-tips {
+          border-top: 1px solid var(--hc-border);
+          padding-top: 22px;
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 18px 24px;
+        }
+        @media (max-width: 680px) {
+          .start-tips { grid-template-columns: 1fr; gap: 14px; }
+        }
+        .start-tip { display: flex; flex-direction: column; gap: 4px; }
+        .start-tip-title { margin: 0; font-size: 12.5px; font-weight: 600; }
+        .start-tip-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--secondary-text-color, #64748b); }
+        /* Calm Context Studio & 2D Plattegrond wizard helpers */
+        .fp-shell-clean {
+          max-width: 1180px;
+          margin: 0 auto;
+          display: flex;
+          flex-direction: column;
+          gap: 16px;
+          padding: 4px 0 18px;
+        }
+        .fp-wiz-header {
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .fp-topbar-clean {
+          border-bottom: 1px solid var(--hc-border);
+          padding-bottom: 10px;
+        }
+        .cs-preset-grid {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 10px;
+        }
+        @media (max-width: 820px) { .cs-preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 540px) { .cs-preset-grid { grid-template-columns: 1fr; } }
+        .cs-preset-card {
+          display: flex;
+          align-items: flex-start;
+          gap: 11px;
+          padding: 12px 13px;
+          min-height: 56px;
+          border-radius: 12px;
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          text-align: left;
+          cursor: pointer;
+          transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .cs-preset-card:hover { border-color: color-mix(in srgb, var(--primary-text-color, #0f172a) 26%, transparent); }
+        .cs-preset-card.active {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 9%, transparent);
+        }
+        .cs-icon-box {
+          width: 30px;
+          height: 30px;
+          border-radius: 9px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+        }
+        .cs-icon-box.lg { width: 34px; height: 34px; border-radius: 10px; }
+        .cs-preset-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+        .cs-preset-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+        .cs-preset-title { font-size: 13px; font-weight: 600; line-height: 1.3; }
+        .cs-preset-desc { font-size: 11.5px; color: var(--secondary-text-color, #64748b); line-height: 1.35; }
+        .cs-count { font-size: 11.5px; font-weight: 400; color: var(--secondary-text-color, #64748b); font-variant-numeric: tabular-nums; margin-left: 6px; }
+        .cs-source-row {
+          width: 100%;
+          border: 0;
+          border-bottom: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          text-align: left;
+          font-family: inherit;
+        }
+        .cs-source-row:hover { background: color-mix(in srgb, var(--primary-text-color, #0f172a) 3%, transparent); }
+        .cs-switch-pill {
+          position: relative;
+          width: 42px;
+          height: 24px;
+          border-radius: 999px;
+          flex-shrink: 0;
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 22%, transparent);
+          transition: background-color 0.18s ease;
+        }
+        .cs-switch-pill.on { background: var(--hc-accent, #0284c7); }
+        .cs-switch-knob {
+          position: absolute;
+          top: 3px;
+          left: 3px;
+          width: 18px;
+          height: 18px;
+          border-radius: 999px;
+          background: #fff;
+          box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+          transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .cs-switch-pill.on .cs-switch-knob { transform: translateX(18px); }
+        .cs-toggles-strip {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 10px 20px;
+          border-top: 1px solid var(--hc-border);
+          border-bottom: 1px solid var(--hc-border);
+          padding: 10px 0;
+        }
+        .cs-mini-switch {
+          position: relative;
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 12px;
+          color: var(--secondary-text-color, #64748b);
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .mg-switch-track.sm { width: 34px; height: 20px; }
+        .mg-switch-thumb.sm { width: 14px; height: 14px; }
+        .mg-switch-input:checked + .mg-switch-track.sm .mg-switch-thumb.sm { transform: translateX(14px); }
+        .cs-item-row {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          padding: 11px 6px;
+          border: 0;
+          border-bottom: 1px solid var(--hc-border);
+          background: transparent;
+          color: inherit;
+          text-align: left;
+          cursor: pointer;
+          transition: background-color 0.14s ease;
+        }
+        .cs-item-row:last-child { border-bottom: 0; }
+        .cs-item-row:hover { background: color-mix(in srgb, var(--primary-text-color, #0f172a) 3%, transparent); }
+        .cs-item-row.selected { background: color-mix(in srgb, var(--hc-accent, #0284c7) 9%, transparent); }
+        .cs-row-meta {
+          font-size: 11.5px;
+          color: var(--secondary-text-color, #64748b);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
         .hc-stat-strip {
           display: grid;
           grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -6758,6 +8454,66 @@ class HomeContextPanel extends HTMLElement {
         .fp-vertex-handle:hover {
           transform: translate(-50%, -50%) scale(1.22);
         }
+        .fp-vertex-handle.is-selected {
+          width: 15px;
+          height: 15px;
+          background: var(--hc-accent, #0284c7);
+          border-color: #ffffff;
+          box-shadow: 0 0 0 3px color-mix(in srgb, var(--hc-accent, #0284c7) 40%, transparent), 0 1px 6px rgba(0, 0, 0, 0.35);
+          transform: translate(-50%, -50%) scale(1.08);
+        }
+        .fp-preset-grid {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 10px;
+        }
+        @media (max-width: 520px) {
+          .fp-preset-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+        }
+        .fp-preset-card {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 6px;
+          padding: 12px 10px;
+          border-radius: 12px;
+          border: 1px solid var(--hc-border);
+          background: var(--hc-surface-soft);
+          color: var(--hc-text);
+          cursor: pointer;
+          text-align: center;
+          transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+        }
+        .fp-preset-card:hover {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 8%, var(--hc-surface-soft));
+        }
+        .fp-preset-label {
+          font-size: 12px;
+          font-weight: 600;
+        }
+        .fp-preset-desc {
+          font-size: 10.5px;
+          color: var(--hc-muted);
+        }
+        .link-quiet {
+          background: transparent;
+          border: none;
+          padding: 0;
+          color: var(--hc-muted);
+          cursor: pointer;
+          font-family: inherit;
+        }
+        .link-quiet:hover:not(:disabled) {
+          color: var(--hc-text);
+          text-decoration: underline;
+        }
+        .link-quiet:disabled {
+          opacity: 0.4;
+          cursor: not-allowed;
+        }
         .fp-vertex-mid {
           position: absolute;
           width: 16px;
@@ -6830,6 +8586,10 @@ class HomeContextPanel extends HTMLElement {
 
             <div class="nav-tabs" role="tablist">
               <span class="nav-tab-pill" aria-hidden="true"></span>
+              <button class="nav-tab ${this._activeTab === "start" ? "active" : ""}" role="tab" aria-selected="${this._activeTab === "start"}" data-nav-tab="start">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+                <span>Start</span>
+              </button>
               <button class="nav-tab ${this._activeTab === "studio" ? "active" : ""}" role="tab" aria-selected="${this._activeTab === "studio"}" data-nav-tab="studio">
                 ${this._domainIconSvg("automation", 14)}
                 <span>Context Studio</span>
@@ -6851,11 +8611,13 @@ class HomeContextPanel extends HTMLElement {
 
         <div class="flow ${this._activeTab === "floorplan" ? "flow-wide" : ""} ${this._activeTab === "floorplan" && this._fpFullscreen ? "fp-fullscreen" : ""}">
           ${
-            this._activeTab === "studio"
-              ? this._renderStudioView()
-              : this._activeTab === "floorplan"
-                ? this._renderFloorplanView()
-                : this._renderManageView()
+            this._activeTab === "start"
+              ? this._renderStartView()
+              : this._activeTab === "studio"
+                ? this._renderStudioView()
+                : this._activeTab === "floorplan"
+                  ? this._renderFloorplanView()
+                  : this._renderManageView()
           }
         </div>
       </div>
@@ -6884,7 +8646,13 @@ class HomeContextPanel extends HTMLElement {
       });
     });
 
-    if (this._activeTab === "studio") {
+    if (this._activeTab === "start") {
+      this.shadowRoot.querySelectorAll("[data-start-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this._handleStartAction(btn.getAttribute("data-start-action"));
+        });
+      });
+    } else if (this._activeTab === "studio") {
       this.shadowRoot.querySelectorAll("[data-preset]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const pid = btn.getAttribute("data-preset");
@@ -7007,6 +8775,7 @@ class HomeContextPanel extends HTMLElement {
         btn.addEventListener("click", () => {
           const nextStep = Number(btn.getAttribute("data-wizard-step"));
           if (nextStep >= 1 && nextStep <= 4 && nextStep !== this._wizardStep) {
+            this._wizardDir = nextStep > (this._wizardStep || 1) ? "fwd" : "back";
             this._runTransition(() => {
               this._wizardStep = nextStep;
               this._render();
@@ -7157,6 +8926,22 @@ class HomeContextPanel extends HTMLElement {
     } else if (this._activeTab === "floorplan") {
       this._bindFloorplanEvents();
     } else {
+      const goManageStep = (next) => {
+        const clamped = Math.max(1, Math.min(4, Number(next) || 1));
+        if (clamped === this._manageStep) return;
+        this._manageDir = clamped > (this._manageStep || 1) ? "fwd" : "back";
+        this._runTransition(() => {
+          this._manageStep = clamped;
+          this._render();
+        });
+      };
+
+      this.shadowRoot.querySelectorAll("[data-manage-step]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          goManageStep(btn.getAttribute("data-manage-step"));
+        });
+      });
+
       this.shadowRoot.getElementById("dismissStatusBtn")?.addEventListener("click", () => {
         this._statusMessage = "";
         this._render();
@@ -7167,6 +8952,7 @@ class HomeContextPanel extends HTMLElement {
           this._feedbackCategory = btn.getAttribute("data-fb-cat");
           this._feedbackBatchIndex = 0;
           this._feedbackExportPrompt = "";
+          this._feedbackParseResult = null;
           this._render();
         });
       });
@@ -7176,9 +8962,33 @@ class HomeContextPanel extends HTMLElement {
         this._render();
       });
 
+      this.shadowRoot.getElementById("mgNextGenerateBtn")?.addEventListener("click", () => {
+        const catDom =
+          this._feedbackCategory === "automations"
+            ? "automation"
+            : this._feedbackCategory === "scripts"
+              ? "script"
+              : "scene";
+        const all = this._entities.filter((e) => e.domain === catDom);
+        const filtered = this._feedbackOnlyMissing
+          ? all.filter((e) => !this._descriptions[e.entity_id])
+          : all;
+        if (filtered.length === 0) {
+          goManageStep(2);
+        } else {
+          this._generateBatchExportPrompt();
+        }
+      });
+
       this.shadowRoot.getElementById("generateBatchBtn")?.addEventListener("click", () =>
         this._generateBatchExportPrompt()
       );
+      this.shadowRoot.getElementById("generateBatchEmptyBtn")?.addEventListener("click", () =>
+        this._generateBatchExportPrompt()
+      );
+      this.shadowRoot.getElementById("feedbackPromptArea")?.addEventListener("focus", (e) => {
+        e.target.select();
+      });
       this.shadowRoot.getElementById("copyFeedbackPromptBtn")?.addEventListener("click", () =>
         this._copyText(this._feedbackExportPrompt, "_feedbackExportCopied")
       );
@@ -7229,6 +9039,17 @@ class HomeContextPanel extends HTMLElement {
         this._saveSettings({ include_enriched_descriptions: e.target.checked });
       });
 
+      this.shadowRoot.getElementById("savedDescSearchInput")?.addEventListener("input", (e) => {
+        this._savedDescSearch = e.target.value;
+        this._render();
+        const el = this.shadowRoot.getElementById("savedDescSearchInput");
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+
       this.shadowRoot.querySelectorAll(".edit-desc-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const id = btn.getAttribute("data-id");
@@ -7236,6 +9057,12 @@ class HomeContextPanel extends HTMLElement {
           this._editingDescriptionText = this._descriptions[id] || "";
           this._render();
         });
+      });
+
+      this.shadowRoot.getElementById("cancelEditDescBtn")?.addEventListener("click", () => {
+        this._editingDescriptionId = null;
+        this._editingDescriptionText = "";
+        this._render();
       });
 
       this.shadowRoot.getElementById("editDescField")?.addEventListener("input", (e) => {
@@ -7492,6 +9319,38 @@ class HomeContextPanel extends HTMLElement {
     const activeFloor = this._floorplans.find((f) => f.id === this._activeFloorId);
     if (!activeFloor) return;
     const dims = this._getFloorDims(activeFloor);
+
+    this.shadowRoot.querySelectorAll("[data-fp-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextStep = Number(btn.getAttribute("data-fp-step"));
+        if (!(nextStep >= 1 && nextStep <= 4)) return;
+        this._runTransition(() => {
+          this._fpPanMode = false;
+          this._fpViewMenuOpen = false;
+          if (nextStep === 1) {
+            this._editorMode = "rooms";
+          } else if (nextStep === 2) {
+            this._editorMode = "openings";
+          } else if (nextStep === 3) {
+            this._editorMode = "devices";
+          } else {
+            this._editorMode = "select";
+          }
+          this._render();
+        });
+      });
+    });
+
+    this.shadowRoot.getElementById("fpFooterToStudioBtn")?.addEventListener("click", () => {
+      this._activeSources.add("entities");
+      this._outputDirty = false;
+      this._rebuildOutput();
+      this._runTransition(() => {
+        this._activeTab = "studio";
+        this._wizardStep = 3;
+        this._render();
+      });
+    });
 
     this.shadowRoot.querySelectorAll("[data-editor-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -7881,12 +9740,72 @@ class HomeContextPanel extends HTMLElement {
     });
 
     this.shadowRoot.getElementById("addRoomBtn")?.addEventListener("click", () => {
-      this._pushFpHistory();
-      this._addRoomToActiveFloor();
+      this._fpRoomPresetModalOpen = true;
+      this._render();
+    });
+
+    if (this._fpRoomPresetModalOpen) {
+      this.shadowRoot.getElementById("fpPresetBackdrop")?.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) {
+          this._fpRoomPresetModalOpen = false;
+          this._render();
+        }
+      });
+      this.shadowRoot.getElementById("fpPresetCloseBtn")?.addEventListener("click", () => {
+        this._fpRoomPresetModalOpen = false;
+        this._render();
+      });
+      this.shadowRoot.querySelectorAll("[data-room-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const preset = btn.getAttribute("data-room-preset") || "rect";
+          this._pushFpHistory();
+          this._addRoomToActiveFloor(preset);
+        });
+      });
+      this.shadowRoot.getElementById("fpPresetDrawBtn")?.addEventListener("click", () => {
+        this._fpRoomPresetModalOpen = false;
+        this._editorMode = "draw";
+        this._render();
+      });
+      this.shadowRoot.getElementById("fpPresetAiBtn")?.addEventListener("click", () => {
+        this._fpRoomPresetModalOpen = false;
+        this._fpAiCopied = false;
+        this._fpAiModalOpen = true;
+        this._render();
+      });
+    }
+
+    this.shadowRoot.getElementById("fpQuickExportPromptBtn")?.addEventListener("click", async () => {
+      const prompt = this._buildFloorplanLayoutPrompt(this._fpAiDescription, activeFloor);
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+        await navigator.clipboard.writeText(prompt);
+        this._fpQuickPromptCopied = true;
+        const btn = this.shadowRoot.getElementById("fpQuickExportPromptBtn");
+        if (btn) {
+          btn.classList.add("active");
+          btn.textContent = "Gekopieerd";
+        }
+        window.setTimeout(() => {
+          this._fpQuickPromptCopied = false;
+          const b = this.shadowRoot?.getElementById("fpQuickExportPromptBtn");
+          if (b) {
+            b.classList.remove("active");
+            b.textContent = "Prompt";
+          }
+        }, 2000);
+      } catch {
+        this._fpShowPromptPreview = true;
+        this._fpAiApplyMode = (activeFloor.rooms || []).length > 0 ? "replace" : "append";
+        this._fpAiModalOpen = true;
+        this._render();
+      }
     });
 
     this.shadowRoot.getElementById("fpAiLayoutBtn")?.addEventListener("click", () => {
       this._fpAiCopied = false;
+      this._fpShowPromptPreview = false;
+      this._fpAiApplyMode = (activeFloor.rooms || []).length > 0 ? "replace" : "append";
       this._fpAiModalOpen = true;
       this._render();
     });
@@ -7906,6 +9825,13 @@ class HomeContextPanel extends HTMLElement {
         this._fpAiModalOpen = false;
         this._render();
       });
+      this.shadowRoot.getElementById("fpAiTogglePromptBtn")?.addEventListener("click", () => {
+        this._fpShowPromptPreview = !this._fpShowPromptPreview;
+        this._render();
+      });
+      this.shadowRoot.getElementById("fpAiFullPromptText")?.addEventListener("focus", (e) => {
+        e.target.select();
+      });
       this.shadowRoot.getElementById("fpAiExampleBtn")?.addEventListener("click", () => {
         this._fpAiDescription = `Verdieping ${dims.width_m}×${dims.depth_m}m. Links een grote woonkamer (${Math.max(4, Math.round(dims.width_m * 0.58))}×${dims.depth_m}m) met houten vloer, rechtsachter een keuken (${Math.max(3, Math.round(dims.width_m * 0.42))}×${Math.max(3, Math.round(dims.depth_m * 0.55))}m) met tegels en rechtsvoor de hal.`;
         const descEl = this.shadowRoot.getElementById("fpAiDescInput");
@@ -7913,13 +9839,18 @@ class HomeContextPanel extends HTMLElement {
       });
       this.shadowRoot.getElementById("fpAiDescInput")?.addEventListener("input", (e) => {
         this._fpAiDescription = e.target.value;
+        if (this._fpShowPromptPreview) {
+          const previewEl = this.shadowRoot.getElementById("fpAiFullPromptText");
+          if (previewEl) {
+            previewEl.value = this._buildFloorplanLayoutPrompt(this._fpAiDescription, activeFloor);
+          }
+        }
       });
       this.shadowRoot.getElementById("fpAiCopyPromptBtn")?.addEventListener("click", async () => {
         const prompt = this._buildFloorplanLayoutPrompt(this._fpAiDescription, activeFloor);
         try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(prompt);
-          }
+          if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+          await navigator.clipboard.writeText(prompt);
           this._fpAiCopied = true;
           const btn = this.shadowRoot.getElementById("fpAiCopyPromptBtn");
           if (btn) {
@@ -7931,11 +9862,12 @@ class HomeContextPanel extends HTMLElement {
             const b = this.shadowRoot?.getElementById("fpAiCopyPromptBtn");
             if (b) {
               b.classList.remove("btn-copied");
-              b.textContent = "Kopieer prompt voor LLM";
+              b.textContent = "Kopieer volledige prompt";
             }
           }, 2200);
         } catch {
-          this._statusMessage = "Kopiëren mislukt; selecteer de tekst handmatig.";
+          this._fpShowPromptPreview = true;
+          this._render();
         }
       });
       this.shadowRoot.getElementById("fpAiJsonInput")?.addEventListener("input", (e) => {
@@ -7954,6 +9886,12 @@ class HomeContextPanel extends HTMLElement {
           this.shadowRoot.querySelectorAll("[data-ai-apply-mode]").forEach((b) => {
             b.classList.toggle("active", b === btn);
           });
+          const applyBtn = this.shadowRoot.getElementById("fpAiApplyBtn");
+          if (applyBtn) {
+            const hasRooms = (activeFloor.rooms || []).length > 0;
+            applyBtn.textContent =
+              hasRooms && this._fpAiApplyMode === "replace" ? "Importeer aanpassingen" : "Maak kamers";
+          }
         });
       });
       this.shadowRoot.getElementById("fpAiApplyBtn")?.addEventListener("click", () => {
@@ -8325,6 +10263,7 @@ class HomeContextPanel extends HTMLElement {
         e.stopPropagation();
         const roomId = dot.getAttribute("data-vertex-room");
         const idx = Number(dot.getAttribute("data-vertex-idx"));
+        this._fpSelectedVertexIdx = idx;
         const room = activeFloor.rooms.find((r) => r.id === roomId);
         if (!room || room.locked || !canvas) return;
         const pts = this._getRoomPolyPoints(room);
@@ -8426,6 +10365,7 @@ class HomeContextPanel extends HTMLElement {
           y: this._roundTwo((a.y + b.y) / 2),
         });
         room.points = pts;
+        this._fpSelectedVertexIdx = idx + 1;
         this._markFpDirty();
         this._render();
       });
@@ -8651,37 +10591,76 @@ class HomeContextPanel extends HTMLElement {
         this._render();
       });
 
-      this.shadowRoot.querySelectorAll("[data-shape-preset]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          if (selectedRoom.locked) return;
-          const preset = btn.getAttribute("data-shape-preset");
-          this._pushFpHistory();
-          const pts = this._buildRoomShapePreset(selectedRoom, preset);
-          if (pts) {
-            selectedRoom.points = pts;
-          } else {
-            delete selectedRoom.points;
-            if (this._fpEditVerticesRoomId === selectedRoom.id) {
-              this._fpEditVerticesRoomId = null;
-            }
-          }
-          this._editorMode = "rooms";
-          this._markFpDirty();
-          this._outputDirty = false;
-          this._rebuildOutput();
-          this._render();
-        });
+      this.shadowRoot.getElementById("fpResetRectBtn")?.addEventListener("click", () => {
+        if (selectedRoom.locked) return;
+        this._pushFpHistory();
+        delete selectedRoom.points;
+        this._fpSelectedVertexIdx = null;
+        if (this._fpEditVerticesRoomId === selectedRoom.id) {
+          this._fpEditVerticesRoomId = null;
+        }
+        this._markFpDirty();
+        this._outputDirty = false;
+        this._rebuildOutput();
+        this._render();
       });
+
+      this.shadowRoot.getElementById("fpDeletePtBtn")?.addEventListener("click", () => {
+        if (selectedRoom.locked || this._fpSelectedVertexIdx === null) return;
+        const pts = this._getRoomPolyPoints(selectedRoom);
+        if (pts.length <= 3) return;
+        const idx = this._fpSelectedVertexIdx;
+        this._pushFpHistory();
+        pts.splice(idx, 1);
+        selectedRoom.points = pts;
+        const bb = this._bboxFromPoints(pts);
+        selectedRoom.x = bb.x;
+        selectedRoom.y = bb.y;
+        selectedRoom.width = bb.width;
+        selectedRoom.height = bb.height;
+        this._fpSelectedVertexIdx = Math.min(idx, pts.length - 1);
+        this._markFpDirty();
+        this._outputDirty = false;
+        this._rebuildOutput();
+        this._render();
+      });
+
+      const updatePtCoord = (axis, rawVal) => {
+        if (selectedRoom.locked || this._fpSelectedVertexIdx === null) return;
+        const pts = this._getRoomPolyPoints(selectedRoom);
+        const idx = this._fpSelectedVertexIdx;
+        if (!pts[idx]) return;
+        const nextPct = this._physToPct(
+          Number(rawVal),
+          axis === "x" ? dims.width_m : dims.depth_m,
+          dims.unit
+        );
+        pts[idx] = axis === "x" ? { x: nextPct, y: pts[idx].y } : { x: pts[idx].x, y: nextPct };
+        selectedRoom.points = pts;
+        const bb = this._bboxFromPoints(pts);
+        selectedRoom.x = bb.x;
+        selectedRoom.y = bb.y;
+        selectedRoom.width = bb.width;
+        selectedRoom.height = bb.height;
+        this._markFpDirty();
+        this._outputDirty = false;
+        this._rebuildOutput();
+        this._render();
+      };
+      this.shadowRoot.getElementById("fpPtXInput")?.addEventListener("change", (e) => updatePtCoord("x", e.target.value));
+      this.shadowRoot.getElementById("fpPtYInput")?.addEventListener("change", (e) => updatePtCoord("y", e.target.value));
 
       const toggleEditVerts = () => {
         if (selectedRoom.locked) return;
         if (this._fpEditVerticesRoomId === selectedRoom.id) {
           this._fpEditVerticesRoomId = null;
+          this._fpSelectedVertexIdx = null;
         } else {
           if (!Array.isArray(selectedRoom.points) || selectedRoom.points.length < 3) {
             selectedRoom.points = this._getRoomPolyPoints(selectedRoom);
           }
           this._fpEditVerticesRoomId = selectedRoom.id;
+          this._fpSelectedVertexIdx = 0;
           this._editorMode = "rooms";
         }
         this._render();

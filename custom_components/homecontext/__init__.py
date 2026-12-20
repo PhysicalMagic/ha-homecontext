@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from homeassistant.components import frontend
@@ -23,6 +24,18 @@ from .storage import HomeContextStore
 from .websocket_api import async_register_websockets
 
 
+def _get_panel_version() -> str:
+    """Return the integration version from manifest.json for cache busting."""
+    try:
+        manifest = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))
+        version = str(manifest.get("version") or "").strip()
+        if version:
+            return version
+    except (OSError, ValueError):
+        pass
+    return "0.4.0"
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up HomeContext from a config entry."""
     hass.data.setdefault(DOMAIN, {})
@@ -42,6 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ]
     )
 
+    panel_version = _get_panel_version()
     frontend.async_register_built_in_panel(
         hass,
         component_name="custom",
@@ -51,7 +65,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         config={
             "_panel_custom": {
                 "name": PANEL_ELEMENT_NAME,
-                "module_url": f"{STATIC_URL_PATH}/{PANEL_JS_FILE}",
+                "module_url": f"{STATIC_URL_PATH}/{PANEL_JS_FILE}?v={panel_version}",
                 "embed_iframe": False,
                 "trust_external": False,
             }
