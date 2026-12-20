@@ -268,6 +268,7 @@ class HomeContextPanel extends HTMLElement {
     this._fpLabelMode = "pins"; // "pins" | "names" | "full"
     this._fpDomainFilter = "all"; // "all" | "light" | "sensor" | "switch" | "climate"
     this._fpZoomPct = 100;
+    this._fpFitStagePx = 0;
     this._fpFullscreen = false;
     this._fpFsDrawerOpen = false;
     this._fpFsViewMenuOpen = false;
@@ -311,7 +312,10 @@ class HomeContextPanel extends HTMLElement {
   }
 
   connectedCallback() {
-    this._onWindowResize = () => this._syncTabPill();
+    this._onWindowResize = () => {
+      this._syncTabPill();
+      this._syncFpFitStage();
+    };
     window.addEventListener("resize", this._onWindowResize);
     this._onBeforeUnload = (e) => {
       if (this._floorplansDirty) {
@@ -497,6 +501,29 @@ class HomeContextPanel extends HTMLElement {
       pill.style.transition = "";
     }
     this._lastTabRect = { left: targetLeft, width: targetWidth };
+  }
+
+  _syncFpFitStage() {
+    if (this._activeTab !== "floorplan") return;
+    const vp = this.shadowRoot?.querySelector(".fp-scroll-viewport");
+    const stage = this.shadowRoot?.querySelector(".fp-zoom-stage");
+    const activeFloor =
+      this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0] || null;
+    if (!vp || !stage || !activeFloor) return;
+    const dims = this._getFloorDims(activeFloor);
+    const cs = window.getComputedStyle(vp);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const chromeX = activeFloor.front_edge === "left" || activeFloor.front_edge === "right" ? 92 : 68;
+    const chromeY = activeFloor.front_edge === "top" || activeFloor.front_edge === "bottom" ? 56 : 34;
+    const availW = Math.max(220, vp.clientWidth - padX - chromeX);
+    const availH = Math.max(180, vp.clientHeight - padY - chromeY);
+    const aspect = Math.max(0.25, dims.width_m / Math.max(0.25, dims.depth_m));
+    const fitCanvasW = Math.min(availW, availH * aspect);
+    this._fpFitStagePx = Math.round(Math.max(260, fitCanvasW + chromeX));
+    stage.style.width = `${Math.round((this._fpFitStagePx * this._fpZoomPct) / 100)}px`;
+    stage.style.minWidth = "0";
+    stage.style.maxWidth = "none";
   }
 
   async _initialLoad() {
@@ -4715,7 +4742,7 @@ class HomeContextPanel extends HTMLElement {
           <div class="fp-layout">
             <div class="fp-canvas-col">
               <div class="fp-scroll-viewport">
-                <div class="fp-zoom-stage" style="width:${this._fpZoomPct}%;min-width:100%;">
+                <div class="fp-zoom-stage" style="width:${this._fpFitStagePx > 0 ? `${Math.round((this._fpFitStagePx * this._fpZoomPct) / 100)}px` : `${this._fpZoomPct}%`};min-width:0;max-width:none;margin:auto;flex-shrink:0;">
                   <div class="fp-ruler-x">
                     ${ticksX.map((t) => `<span>${this._escapeHtml(t)}</span>`).join("")}
                   </div>
@@ -5488,16 +5515,28 @@ class HomeContextPanel extends HTMLElement {
           }
         }
         .toolbar {
-          display: flex;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
           align-items: center;
-          justify-content: space-between;
-          flex-wrap: wrap;
-          gap: 12px;
-          padding: 9px 18px;
-          background: var(--hc-surface);
+          gap: 12px 16px;
+          padding: 10px 20px;
+          background: transparent;
           border-bottom: 1px solid var(--hc-border);
           color: var(--primary-text-color, #1e293b);
           flex-shrink: 0;
+        }
+        .toolbar-brand {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          min-width: 0;
+          justify-self: start;
+        }
+        .toolbar-center {
+          display: flex;
+          justify-content: center;
+          min-width: 0;
+          justify-self: center;
         }
         .brand-lockup {
           display: flex;
@@ -5505,8 +5544,8 @@ class HomeContextPanel extends HTMLElement {
           gap: 9px;
         }
         .brand-mark {
-          width: 30px;
-          height: 30px;
+          width: 28px;
+          height: 28px;
           border-radius: 8px;
           background: var(--hc-accent-soft);
           border: 1px solid var(--hc-accent-border);
@@ -5517,11 +5556,12 @@ class HomeContextPanel extends HTMLElement {
           flex-shrink: 0;
         }
         .brand-title {
-          font-size: 15px;
+          font-size: 14.5px;
           font-weight: 700;
           letter-spacing: -0.01em;
           display: block;
           line-height: 1.15;
+          white-space: nowrap;
         }
         .nav-tabs {
           position: relative;
@@ -5529,8 +5569,8 @@ class HomeContextPanel extends HTMLElement {
           flex-wrap: nowrap;
           gap: 3px;
           padding: 3px;
-          border-radius: 10px;
-          background: var(--hc-surface-elevated);
+          border-radius: 11px;
+          background: color-mix(in srgb, var(--primary-text-color, #64748b) 6%, transparent);
           border: 1px solid var(--hc-border);
           overflow-x: auto;
           -webkit-overflow-scrolling: touch;
@@ -5545,10 +5585,9 @@ class HomeContextPanel extends HTMLElement {
           top: 3px;
           bottom: 3px;
           left: 0;
-          border-radius: 7px;
-          background: var(--hc-surface);
+          border-radius: 8px;
+          background: color-mix(in srgb, var(--primary-text-color, #64748b) 10%, var(--primary-background-color, #ffffff));
           border: 1px solid var(--hc-border-strong);
-          box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
           pointer-events: none;
           opacity: 0;
           transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), width 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease;
@@ -5587,11 +5626,24 @@ class HomeContextPanel extends HTMLElement {
         .token-status {
           display: inline-flex;
           align-items: center;
+          justify-self: end;
           font-size: 12px;
           font-weight: 500;
           color: var(--secondary-text-color, #64748b);
           font-variant-numeric: tabular-nums;
           white-space: nowrap;
+        }
+        @media (max-width: 920px) {
+          .toolbar {
+            grid-template-columns: 1fr auto;
+            padding: 10px 14px;
+            gap: 10px;
+          }
+          .toolbar-center {
+            grid-column: 1 / -1;
+            justify-self: stretch;
+          }
+          .nav-tabs { width: 100%; justify-content: flex-start; }
         }
         .flow {
           max-width: 1100px;
@@ -6267,7 +6319,6 @@ class HomeContextPanel extends HTMLElement {
           .mobile-hide { display: none !important; }
           .mobile-show { display: inline !important; }
           .toolbar { padding: 10px 12px; gap: 10px; }
-          .toolbar-left { width: 100%; gap: 10px !important; }
           .nav-tabs { width: 100%; }
           .nav-tab { padding: 9px 12px; font-size: 12.5px; }
           .token-status { display: none; }
@@ -6793,7 +6844,7 @@ class HomeContextPanel extends HTMLElement {
           color: var(--secondary-text-color, #64748b);
           font-variant-numeric: tabular-nums;
         }
-        /* v0.4.0 beta calm Manage & single-viewport 2D editor styles */
+        /* v0.5.0 beta calm Manage & single-viewport 2D editor styles */
         .hc-inline-notice {
           display: flex;
           justify-content: space-between;
@@ -8086,6 +8137,8 @@ class HomeContextPanel extends HTMLElement {
           flex: 1;
           min-height: 0;
           overflow: auto;
+          display: flex;
+          flex-direction: column;
           border-radius: 10px;
           border: 1px solid var(--hc-border);
           background: var(--hc-surface);
@@ -8114,12 +8167,14 @@ class HomeContextPanel extends HTMLElement {
           background: transparent;
           padding: 72px 24px 80px !important;
           display: flex;
-          justify-content: center;
-          align-items: flex-start;
+          flex-direction: column;
+          overflow: auto;
         }
         .flow.fp-fullscreen .fp-zoom-stage {
-          max-width: 1400px;
-          min-width: min(100%, 1040px) !important;
+          max-width: none;
+          min-width: 0;
+          margin: auto;
+          flex-shrink: 0;
         }
         .flow.fp-fullscreen .fp-sidebar {
           display: none;
@@ -8572,18 +8627,18 @@ class HomeContextPanel extends HTMLElement {
 
       <div class="hc-shell ${this._activeTab === "floorplan" && !this._fpFullscreen ? "is-fp-shell" : ""}">
         <div class="toolbar">
-          <div class="toolbar-left" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;min-width:0;">
-            <div style="display:flex;align-items:center;gap:10px;">
-              ${this._narrow ? `<ha-menu-button></ha-menu-button>` : ""}
-              <div class="brand-lockup">
-                <span class="brand-mark">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/></svg>
-                </span>
-                <span class="brand-title">HomeContext</span>
-                <span class="brand-beta-badge">0.4.0 beta</span>
-              </div>
+          <div class="toolbar-brand">
+            ${this._narrow ? `<ha-menu-button></ha-menu-button>` : ""}
+            <div class="brand-lockup">
+              <span class="brand-mark">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/></svg>
+              </span>
+              <span class="brand-title">HomeContext</span>
+              <span class="brand-beta-badge">0.5.0 beta</span>
             </div>
+          </div>
 
+          <div class="toolbar-center">
             <div class="nav-tabs" role="tablist">
               <span class="nav-tab-pill" aria-hidden="true"></span>
               <button class="nav-tab ${this._activeTab === "start" ? "active" : ""}" role="tab" aria-selected="${this._activeTab === "start"}" data-nav-tab="start">
@@ -8604,6 +8659,7 @@ class HomeContextPanel extends HTMLElement {
               </button>
             </div>
           </div>
+
           <div class="token-status">
             <span>${this._selectedIds.size} gekozen · ~${tokenEstimate.toLocaleString()} tokens</span>
           </div>
@@ -8625,6 +8681,7 @@ class HomeContextPanel extends HTMLElement {
 
     this._bindEvents();
     this._syncTabPill();
+    this._syncFpFitStage();
   }
 
   _bindEvents() {
@@ -9166,18 +9223,20 @@ class HomeContextPanel extends HTMLElement {
     });
 
     this.shadowRoot.getElementById("fpFsZoomOutBtn")?.addEventListener("click", () => {
-      this._fpZoomPct = Math.max(75, this._fpZoomPct - 25);
+      this._fpZoomPct = Math.max(50, this._fpZoomPct - 25);
       this._render();
     });
 
     this.shadowRoot.getElementById("fpFsZoomInBtn")?.addEventListener("click", () => {
-      this._fpZoomPct = Math.min(225, this._fpZoomPct + 25);
+      this._fpZoomPct = Math.min(300, this._fpZoomPct + 25);
       this._render();
     });
 
     this.shadowRoot.getElementById("fpFsFitBtn")?.addEventListener("click", () => {
       this._fpZoomPct = 100;
       this._render();
+      const vp = this.shadowRoot?.querySelector(".fp-scroll-viewport");
+      if (vp) vp.scrollTo({ top: 0, left: 0, behavior: "smooth" });
     });
 
     this.shadowRoot.getElementById("fpFsViewMenuBtn")?.addEventListener("click", () => {
@@ -9594,12 +9653,14 @@ class HomeContextPanel extends HTMLElement {
     });
 
     this.shadowRoot.getElementById("fpZoomOutBtn")?.addEventListener("click", () => {
-      this._fpZoomPct = Math.max(60, this._fpZoomPct - 25);
+      this._fpZoomPct = Math.max(50, this._fpZoomPct - 25);
       this._render();
     });
     this.shadowRoot.getElementById("fpZoomResetBtn")?.addEventListener("click", () => {
       this._fpZoomPct = 100;
       this._render();
+      const vp = this.shadowRoot?.querySelector(".fp-scroll-viewport");
+      if (vp) vp.scrollTo({ top: 0, left: 0, behavior: "smooth" });
     });
     this.shadowRoot.getElementById("fpZoomInBtn")?.addEventListener("click", () => {
       this._fpZoomPct = Math.min(300, this._fpZoomPct + 25);
@@ -9614,7 +9675,7 @@ class HomeContextPanel extends HTMLElement {
           if (!e.ctrlKey && !e.metaKey) return;
           e.preventDefault();
           const delta = e.deltaY < 0 ? 15 : -15;
-          const nextZoom = Math.max(60, Math.min(300, this._fpZoomPct + delta));
+          const nextZoom = Math.max(50, Math.min(300, this._fpZoomPct + delta));
           if (nextZoom !== this._fpZoomPct) {
             this._fpZoomPct = nextZoom;
             this._render();
@@ -9645,13 +9706,19 @@ class HomeContextPanel extends HTMLElement {
             const dy = e.touches[0].clientY - e.touches[1].clientY;
             const dist = Math.hypot(dx, dy);
             const ratio = dist / pinchStartDist;
-            const nextZoom = Math.max(60, Math.min(300, Math.round(pinchStartZoom * ratio)));
+            const nextZoom = Math.max(50, Math.min(300, Math.round(pinchStartZoom * ratio)));
             if (Math.abs(nextZoom - this._fpZoomPct) >= 3) {
               this._fpZoomPct = nextZoom;
               const stage = viewport.querySelector(".fp-zoom-stage");
-              if (stage) stage.style.width = `${nextZoom}%`;
+              if (stage && this._fpFitStagePx > 0) {
+                stage.style.width = `${Math.round((this._fpFitStagePx * nextZoom) / 100)}px`;
+              } else if (stage) {
+                stage.style.width = `${nextZoom}%`;
+              }
               const resetBtn = this.shadowRoot.getElementById("fpZoomResetBtn");
               if (resetBtn) resetBtn.textContent = `${nextZoom}%`;
+              const fsZoomVal = this.shadowRoot.querySelector(".fp-fs-zoom-val");
+              if (fsZoomVal) fsZoomVal.textContent = `${nextZoom}%`;
             }
           }
         },
