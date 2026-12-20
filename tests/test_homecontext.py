@@ -142,11 +142,31 @@ class HomeContextBackendTests(unittest.TestCase):
                         "width": 50,
                         "height": 80,
                         "locked": True,
+                        "floor_texture": "wood",
+                        "points": [
+                            {"x": 5.5, "y": 10},
+                            {"x": 35, "y": 10},
+                            {"x": 35, "y": 50},
+                            {"x": 55.5, "y": 50},
+                            {"x": 55.5, "y": 90},
+                            {"x": 5.5, "y": 90},
+                        ],
                     }
                 ],
+                "bg_image": "https://example.local/floor.png",
+                "bg_opacity": 42,
+                "bg_fit": "cover",
                 "devices": [
                     {"entity_id": "light.woonkamer_plafond", "x": 40, "y": 50, "room_id": "r1"},
                     {"entity_id": "light.woonkamer_plafond", "x": 99, "y": 99, "room_id": "r1"},
+                ],
+                "openings": [
+                    {"id": "op1", "kind": "door", "orientation": "v", "x": 55.5, "y": 25, "width": 11, "room_id": "r1"},
+                    {"id": "op2", "kind": "invalid", "orientation": "diag", "x": -10, "y": 120, "width": 99, "room_id": None},
+                ],
+                "furniture": [
+                    {"id": "f1", "kind": "sofa", "label": "Hoekbank", "x": 10, "y": 60, "width": 22, "height": 10, "rotation": 90, "room_id": "r1"},
+                    {"id": "f2", "kind": "invalid_kind", "x": -5, "y": 110, "width": 120, "height": 1, "rotation": 45},
                 ],
             }
         ]
@@ -158,8 +178,31 @@ class HomeContextBackendTests(unittest.TestCase):
         self.assertEqual(floor["unit"], "cm")
         self.assertEqual(floor["snap_step_cm"], 25)
         self.assertTrue(floor["rooms"][0]["locked"])
+        self.assertEqual(floor["rooms"][0]["floor_texture"], "wood")
+        self.assertEqual(len(floor["rooms"][0]["points"]), 6)
+        self.assertEqual(floor["bg_image"], "https://example.local/floor.png")
+        self.assertEqual(floor["bg_opacity"], 42)
+        self.assertEqual(floor["bg_fit"], "cover")
+        self.assertEqual(len(floor["furniture"]), 2)
+        self.assertEqual(floor["furniture"][0]["kind"], "sofa")
+        self.assertEqual(floor["furniture"][0]["label"], "Hoekbank")
+        self.assertEqual(floor["furniture"][0]["rotation"], 90)
+        self.assertEqual(floor["furniture"][1]["kind"], "sofa")
+        self.assertEqual(floor["furniture"][1]["x"], 0.0)
+        self.assertEqual(floor["furniture"][1]["y"], 96.0)
+        self.assertEqual(floor["furniture"][1]["width"], 80.0)
+        self.assertEqual(floor["furniture"][1]["height"], 2.0)
+        self.assertEqual(floor["furniture"][1]["rotation"], 0)
         # Duplicate entity placement is deduplicated cleanly
         self.assertEqual(len(floor["devices"]), 1)
+        self.assertEqual(len(floor["openings"]), 2)
+        self.assertEqual(floor["openings"][0]["kind"], "door")
+        self.assertEqual(floor["openings"][0]["orientation"], "v")
+        self.assertEqual(floor["openings"][1]["kind"], "door")
+        self.assertEqual(floor["openings"][1]["orientation"], "h")
+        self.assertEqual(floor["openings"][1]["x"], 0.0)
+        self.assertEqual(floor["openings"][1]["y"], 100.0)
+        self.assertEqual(floor["openings"][1]["width"], 40.0)
 
         store = storage_mod.HomeContextStore(None)
         store._data["floorplans"] = cleaned
@@ -203,6 +246,21 @@ class HomeContextBackendTests(unittest.TestCase):
         single_file = {"alias": "Nachtlamp uit", "trigger": [], "action": []}
         single_entries = ws_mod._extract_dict_entries(single_file, "automation")
         self.assertEqual(len(single_entries), 1)
+
+    def test_extract_entity_refs_collects_unique_ha_entities(self) -> None:
+        sample = {
+            "alias": "Avond",
+            "trigger": [{"entity_id": "binary_sensor.hal_beweging"}],
+            "action": [
+                {"service": "scene.turn_on", "target": {"entity_id": ["scene.filmavond", "light.woonkamer_plafond"]}},
+                {"note": "Herhaal light.woonkamer_plafond en negeer foo.bar"},
+            ],
+        }
+        refs = ws_mod._extract_entity_refs(sample)
+        self.assertEqual(
+            refs,
+            ["binary_sensor.hal_beweging", "light.woonkamer_plafond", "scene.filmavond"],
+        )
 
 
 if __name__ == "__main__":

@@ -114,20 +114,35 @@ def _sanitize_floorplans(raw_floorplans: Any) -> list[dict[str, Any]]:
                 area_name = raw_room.get("area_name")
                 zone_name = raw_room.get("zone_name")
                 color = str(raw_room.get("color") or "#0284c7").strip()
-                cleaned_rooms.append(
-                    {
-                        "id": room_id,
-                        "area_id": str(area_id).strip() if area_id else None,
-                        "area_name": str(area_name).strip() if area_name else None,
-                        "zone_name": str(zone_name).strip() if zone_name else "",
-                        "x": x,
-                        "y": y,
-                        "width": width,
-                        "height": height,
-                        "color": color,
-                        "locked": bool(raw_room.get("locked", False)),
-                    }
-                )
+                room_entry: dict[str, Any] = {
+                    "id": room_id,
+                    "area_id": str(area_id).strip() if area_id else None,
+                    "area_name": str(area_name).strip() if area_name else None,
+                    "zone_name": str(zone_name).strip() if zone_name else "",
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                    "color": color,
+                    "locked": bool(raw_room.get("locked", False)),
+                }
+                raw_points = raw_room.get("points")
+                if isinstance(raw_points, list) and len(raw_points) >= 3:
+                    clean_points: list[dict[str, float]] = []
+                    for pt in raw_points[:32]:
+                        if isinstance(pt, dict) and "x" in pt and "y" in pt:
+                            clean_points.append(
+                                {
+                                    "x": _clamp_coord(pt.get("x"), 0.0, 100.0),
+                                    "y": _clamp_coord(pt.get("y"), 0.0, 100.0),
+                                }
+                            )
+                    if len(clean_points) >= 3:
+                        room_entry["points"] = clean_points
+                raw_tex = str(raw_room.get("floor_texture") or "").strip().lower()
+                if raw_tex in {"wood", "tile", "carpet", "grass"}:
+                    room_entry["floor_texture"] = raw_tex
+                cleaned_rooms.append(room_entry)
 
         cleaned_devices: list[dict[str, Any]] = []
         seen_entities: set[str] = set()
@@ -152,21 +167,116 @@ def _sanitize_floorplans(raw_floorplans: Any) -> list[dict[str, Any]]:
                     }
                 )
 
-        cleaned_floors.append(
-            {
-                "id": floor_id,
-                "name": floor_name,
-                "order": int(raw_floor.get("order", idx)),
-                "front_edge": front_edge,
-                "width_m": width_m,
-                "depth_m": depth_m,
-                "unit": unit,
-                "snap_enabled": snap_enabled,
-                "snap_step_cm": snap_step_cm,
-                "rooms": cleaned_rooms,
-                "devices": cleaned_devices,
-            }
-        )
+        cleaned_openings: list[dict[str, Any]] = []
+        raw_openings = raw_floor.get("openings", [])
+        if isinstance(raw_openings, list):
+            for o_idx, raw_op in enumerate(raw_openings):
+                if not isinstance(raw_op, dict):
+                    continue
+                kind = str(raw_op.get("kind") or "door").strip().lower()
+                if kind not in {"door", "window"}:
+                    kind = "door"
+                orientation = str(raw_op.get("orientation") or "h").strip().lower()
+                if orientation not in {"h", "v"}:
+                    orientation = "h"
+                op_id = str(raw_op.get("id") or f"{floor_id}_open_{o_idx + 1}").strip()
+                ox = _clamp_coord(raw_op.get("x", 10), 0.0, 100.0)
+                oy = _clamp_coord(raw_op.get("y", 10), 0.0, 100.0)
+                owidth = _clamp_coord(raw_op.get("width", 10), 4.0, 40.0)
+                op_room_id = raw_op.get("room_id")
+                op_label = raw_op.get("label")
+                entry: dict[str, Any] = {
+                    "id": op_id,
+                    "kind": kind,
+                    "orientation": orientation,
+                    "x": ox,
+                    "y": oy,
+                    "width": owidth,
+                    "room_id": str(op_room_id).strip() if op_room_id else None,
+                }
+                if isinstance(op_label, str) and op_label.strip():
+                    entry["label"] = op_label.strip()
+                cleaned_openings.append(entry)
+
+        raw_bg_image = raw_floor.get("bg_image")
+        bg_image = ""
+        if isinstance(raw_bg_image, str):
+            stripped_bg = raw_bg_image.strip()
+            # Accept safe data URLs (image/*) or http(s)/relative paths up to ~2.5MB
+            if stripped_bg and len(stripped_bg) <= 2_500_000 and (
+                stripped_bg.startswith("data:image/")
+                or stripped_bg.startswith("http://")
+                or stripped_bg.startswith("https://")
+                or stripped_bg.startswith("/")
+            ):
+                bg_image = stripped_bg
+        try:
+            bg_opacity = int(round(float(raw_floor.get("bg_opacity", 35))))
+        except (TypeError, ValueError):
+            bg_opacity = 35
+        bg_opacity = max(0, min(100, bg_opacity))
+        bg_fit = str(raw_floor.get("bg_fit") or "contain").strip().lower()
+        if bg_fit not in {"contain", "cover"}:
+            bg_fit = "contain"
+
+        cleaned_furniture: list[dict[str, Any]] = []
+        raw_furniture = raw_floor.get("furniture", [])
+        valid_furn_kinds = {"sofa", "bed", "table", "desk", "tv", "kitchen", "plant"}
+        if isinstance(raw_furniture, list):
+            for f_idx, raw_f in enumerate(raw_furniture[:60]):
+                if not isinstance(raw_f, dict):
+                    continue
+                f_kind = str(raw_f.get("kind") or "sofa").strip().lower()
+                if f_kind not in valid_furn_kinds:
+                    f_kind = "sofa"
+                f_id = str(raw_f.get("id") or f"{floor_id}_furn_{f_idx + 1}").strip()
+                fx = _clamp_coord(raw_f.get("x", 20), 0.0, 96.0)
+                fy = _clamp_coord(raw_f.get("y", 20), 0.0, 96.0)
+                fw = _clamp_coord(raw_f.get("width", 14), 2.0, 80.0)
+                fh = _clamp_coord(raw_f.get("height", 8), 2.0, 80.0)
+                try:
+                    rot = int(raw_f.get("rotation", 0))
+                except (TypeError, ValueError):
+                    rot = 0
+                if rot not in {0, 90, 180, 270}:
+                    rot = 0
+                f_room_id = raw_f.get("room_id")
+                f_entry: dict[str, Any] = {
+                    "id": f_id,
+                    "kind": f_kind,
+                    "x": fx,
+                    "y": fy,
+                    "width": fw,
+                    "height": fh,
+                    "rotation": rot,
+                    "room_id": str(f_room_id).strip() if f_room_id else None,
+                }
+                f_label = raw_f.get("label")
+                if isinstance(f_label, str) and f_label.strip():
+                    f_entry["label"] = f_label.strip()[:40]
+                cleaned_furniture.append(f_entry)
+
+        floor_entry: dict[str, Any] = {
+            "id": floor_id,
+            "name": floor_name,
+            "order": int(raw_floor.get("order", idx)),
+            "front_edge": front_edge,
+            "width_m": width_m,
+            "depth_m": depth_m,
+            "unit": unit,
+            "snap_enabled": snap_enabled,
+            "snap_step_cm": snap_step_cm,
+            "rooms": cleaned_rooms,
+            "devices": cleaned_devices,
+            "openings": cleaned_openings,
+            "bg_opacity": bg_opacity,
+            "bg_fit": bg_fit,
+        }
+        if cleaned_furniture:
+            floor_entry["furniture"] = cleaned_furniture
+        if bg_image:
+            floor_entry["bg_image"] = bg_image
+        cleaned_floors.append(floor_entry)
 
     return cleaned_floors
 

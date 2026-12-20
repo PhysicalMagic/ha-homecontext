@@ -29,6 +29,147 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_ENTITY_REF_RE = re.compile(
+    r"\b(?:light|switch|sensor|binary_sensor|climate|fan|media_player|cover|lock|"
+    r"input_boolean|input_number|input_select|input_text|script|scene|automation|"
+    r"person|device_tracker|vacuum|camera|humidifier|number|select|button)\.[a-z0-9_]+\b"
+)
+_IGNORED_SERVICE_KEYS = {"service", "action"}
+_IGNORED_SERVICE_NAMES = {
+    "turn_on",
+    "turn_off",
+    "toggle",
+    "reload",
+    "trigger",
+    "create",
+    "apply",
+    "delete",
+    "set_value",
+    "select_option",
+    "press",
+    "open_cover",
+    "close_cover",
+    "stop_cover",
+    "set_cover_position",
+    "lock",
+    "unlock",
+    "set_temperature",
+    "set_hvac_mode",
+    "set_preset_mode",
+    "set_fan_mode",
+    "set_percentage",
+    "set_humidity",
+    "set_mode",
+    "play_media",
+    "media_play",
+    "media_pause",
+    "media_stop",
+    "volume_set",
+    "volume_mute",
+    "start",
+    "pause",
+    "stop",
+    "return_to_base",
+}
+
+
+def _is_entity_ref(candidate: str) -> bool:
+    _, _, obj_id = candidate.partition(".")
+    return obj_id not in _IGNORED_SERVICE_NAMES
+
+
+def _extract_entity_refs(data: Any) -> list[str]:
+    """Recursively collect unique Home Assistant entity_id references from parsed YAML."""
+    found: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            for match in _ENTITY_REF_RE.findall(node):
+                if _is_entity_ref(match):
+                    found.add(match)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    if k.lower() in _IGNORED_SERVICE_KEYS and isinstance(v, str):
+                        continue
+                    for match in _ENTITY_REF_RE.findall(k):
+                        if _is_entity_ref(match):
+                            found.add(match)
+                _walk(v)
+
+    _walk(data)
+    return sorted(found)
+
+
+def _collect_yaml_relations(config_dir: Path) -> dict[str, dict[str, Any]]:
+    """Scan automations, scripts, and scenes YAML files to map entity references."""
+    relations: dict[str, dict[str, Any]] = {}
+
+    for file_path, source in _collect_yaml_candidates(
+        config_dir, ["automations.yaml", "automations", "packages"]
+    ):
+        for item in _extract_dict_entries(source, "automation"):
+            alias = str(item.get("alias") or "").strip()
+            item_id = str(item.get("id") or "").strip()
+            slug = _slugify_id(alias or item_id or file_path.stem)
+            if not slug:
+                continue
+            key = f"automation.{slug}"
+            relations[key] = {
+                "name": alias or slug,
+                "source": "automations",
+                "refs": _extract_entity_refs(item),
+                "match_id": item_id,
+            }
+
+    for file_path, source in _collect_yaml_candidates(
+        config_dir, ["scripts.yaml", "scripts", "packages"]
+    ):
+        if not isinstance(source, dict):
+            continue
+        script_maps: list[dict[str, Any]] = []
+        if "sequence" in source:
+            script_maps.append({_slugify_id(file_path.stem): source})
+        else:
+            for k, v in source.items():
+                ks = str(k)
+                if (ks == "script" or ks.startswith("script ")) and isinstance(v, dict):
+                    script_maps.append(v)
+                elif isinstance(v, dict) and any(f in v for f in ("sequence", "fields")):
+                    script_maps.append({ks: v})
+        for smap in script_maps:
+            for script_id, sdef in smap.items():
+                if not isinstance(sdef, dict):
+                    continue
+                slug = _slugify_id(str(script_id))
+                if not slug:
+                    continue
+                relations[f"script.{slug}"] = {
+                    "name": str(sdef.get("alias") or slug),
+                    "source": "scripts",
+                    "refs": _extract_entity_refs(sdef),
+                }
+
+    for file_path, source in _collect_yaml_candidates(
+        config_dir, ["scenes.yaml", "scenes", "packages"]
+    ):
+        for item in _extract_dict_entries(source, "scene"):
+            name = str(item.get("name") or "").strip()
+            item_id = str(item.get("id") or "").strip()
+            slug = _slugify_id(name or item_id or file_path.stem)
+            if not slug:
+                continue
+            relations[f"scene.{slug}"] = {
+                "name": name or slug,
+                "source": "scenes",
+                "refs": _extract_entity_refs(item),
+                "match_id": item_id,
+            }
+
+    return relations
 
 
 class _HomeAssistantYamlLoader(yaml.SafeLoader):
@@ -235,6 +376,8 @@ def async_register_websockets(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_description)
     websocket_api.async_register_command(hass, ws_save_settings)
     websocket_api.async_register_command(hass, ws_save_floorplans)
+    websocket_api.async_register_command(hass, ws_get_relations)
+    websocket_api.async_register_command(hass, ws_get_automation_trace)
 
 
 @websocket_api.websocket_command(
@@ -666,3 +809,134 @@ async def ws_save_floorplans(
             "placed_devices_count": sum(len(f.get("devices", [])) for f in saved),
         },
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_relations",
+    }
+)
+@websocket_api.async_response
+async def ws_get_relations(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return entity references for automations, scripts, scenes, and dashboard views."""
+    config_dir = Path(hass.config.config_dir)
+    relations = await hass.async_add_executor_job(_collect_yaml_relations, config_dir)
+
+    # Remap YAML slugs to live HA entity_ids using friendly_name / unique_id where available
+    entity_reg = er.async_get(hass)
+    by_unique: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    for st in hass.states.async_all():
+        domain = st.entity_id.split(".", 1)[0]
+        if domain not in ("automation", "script", "scene"):
+            continue
+        reg = entity_reg.async_get(st.entity_id)
+        if reg and reg.unique_id:
+            by_unique[f"{domain}:{reg.unique_id}"] = st.entity_id
+        fname = str(st.attributes.get("friendly_name") or "").strip()
+        if fname:
+            by_name[f"{domain}:{fname}"] = st.entity_id
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_key, info in relations.items():
+        domain = raw_key.split(".", 1)[0]
+        resolved_key = (
+            by_unique.get(f"{domain}:{info.get('match_id', '')}")
+            or by_name.get(f"{domain}:{info.get('name', '')}")
+            or raw_key
+        )
+        normalized[resolved_key] = {
+            "name": info["name"],
+            "source": info["source"],
+            "refs": info["refs"],
+        }
+
+    # Add Lovelace dashboard views
+    lovelace_data = hass.data.get("lovelace")
+    if lovelace_data and hasattr(lovelace_data, "dashboards"):
+        for url_path, dashboard in lovelace_data.dashboards.items():
+            dash_key = url_path or "lovelace"
+            dash_title = dash_key
+            if getattr(dashboard, "config", None) and isinstance(dashboard.config, dict):
+                dash_title = dashboard.config.get("title") or dash_key
+            try:
+                config = await dashboard.async_load(False)
+                if isinstance(config, dict):
+                    for idx, view in enumerate(config.get("views", [])):
+                        if not isinstance(view, dict):
+                            continue
+                        vpath = str(view.get("path") or idx)
+                        vtitle = str(view.get("title") or f"View {idx + 1}")
+                        normalized[f"dashboard:{dash_key}:{vpath}"] = {
+                            "name": f"{dash_title} / {vtitle}",
+                            "source": "dashboards",
+                            "refs": _extract_entity_refs(view),
+                        }
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Skipping relations for dashboard %s: %s", dash_key, err)
+
+    connection.send_result(msg["id"], {"items": normalized})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_automation_trace",
+        vol.Required("entity_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_get_automation_trace(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Safely return a compact summary of the latest automation trace or last_triggered."""
+    entity_id: str = msg["entity_id"]
+    state = hass.states.get(entity_id)
+    last_triggered = (
+        str(state.attributes.get("last_triggered") or "") if state else ""
+    )
+
+    summary: dict[str, Any] = {
+        "entity_id": entity_id,
+        "found": False,
+        "timestamp": last_triggered or None,
+        "state": None,
+        "trigger": None,
+        "step": None,
+        "error": None,
+    }
+
+    try:
+        trace_data = hass.data.get("trace")
+        if trace_data is not None and hasattr(trace_data, "async_list_traces"):
+            entity_reg = er.async_get(hass)
+            reg_entry = entity_reg.async_get(entity_id)
+            item_id = (
+                reg_entry.unique_id
+                if reg_entry and reg_entry.unique_id
+                else entity_id.split(".", 1)[-1]
+            )
+            traces = trace_data.async_list_traces("automation", item_id) or []
+            if traces:
+                latest = sorted(
+                    traces,
+                    key=lambda t: str(t.get("timestamp", {}).get("start", "")),
+                    reverse=True,
+                )[0]
+                summary["found"] = True
+                summary["timestamp"] = str(
+                    latest.get("timestamp", {}).get("start") or last_triggered or ""
+                ) or None
+                summary["state"] = str(latest.get("state") or "") or None
+                summary["trigger"] = str(latest.get("trigger") or "") or None
+                summary["error"] = str(latest.get("error") or "") or None
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not read trace for %s: %s", entity_id, err)
+
+    connection.send_result(msg["id"], summary)
+
