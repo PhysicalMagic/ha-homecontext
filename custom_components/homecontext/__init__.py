@@ -33,7 +33,7 @@ def _get_panel_version() -> str:
             return version
     except (OSError, ValueError):
         pass
-    return "0.5.0"
+    return "1.0.0"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

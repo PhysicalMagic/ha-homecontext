@@ -302,7 +302,8 @@ class HomeContextPanel extends HTMLElement {
     this._fpFitStagePx = 0;
     this._fpFullscreen = false;
     this._fpFsDrawerOpen = false;
-    this._fpFsViewMenuOpen = false;
+    this._fpFsLeftOpen = false;
+    this._fpFsLeftTab = "structure"; // "structure" | "insert"
     this._fpViewMenuOpen = false;
     this._fpAddFloorOpen = false;
     this._fpSidebarTab = "inspect"; // "inspect" | "devices"
@@ -381,13 +382,14 @@ class HomeContextPanel extends HTMLElement {
           return;
         }
         if (this._fpFullscreen) {
-          if (this._fpFsViewMenuOpen) {
-            this._fpFsViewMenuOpen = false;
+          const isNarrow = typeof window === "undefined" || window.innerWidth < 1024;
+          if (isNarrow && this._fpFsDrawerOpen) {
+            this._fpFsDrawerOpen = false;
             this._render();
             return;
           }
-          if (this._fpFsDrawerOpen) {
-            this._fpFsDrawerOpen = false;
+          if (isNarrow && this._fpFsLeftOpen) {
+            this._fpFsLeftOpen = false;
             this._render();
             return;
           }
@@ -5369,16 +5371,24 @@ class HomeContextPanel extends HTMLElement {
                   : ""
               }`
             : activeFloor
-              ? `<div class="fp-fs-dock-wrap">
-                  <div class="fp-fs-dock hc-dock-top" role="toolbar" aria-label="2D editor balk">
-                    <select id="fpFsFloorSelect" class="fp-fs-select" aria-label="Actieve verdieping">
-                      ${this._floorplans
-                        .map(
-                          (f) => `<option value="${this._escapeHtml(f.id)}" ${activeFloor.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)}</option>`
-                        )
-                        .join("")}
-                    </select>
-                    <span class="fp-fs-sep" aria-hidden="true"></span>
+              ? (() => {
+                  const fsDims = this._getFloorDims(activeFloor);
+                  return `<header class="fp-fs-topbar hc-dock-top" role="toolbar" aria-label="2D editor balk">
+                    <div class="fp-fs-tb-group fp-fs-tb-left">
+                      <button type="button" class="fp-fs-btn ${this._fpFsLeftOpen ? "soft-active" : ""}" id="fpFsLeftBtn" aria-pressed="${this._fpFsLeftOpen ? "true" : "false"}" title="Structuur &amp; invoegen zijbalk">Structuur</button>
+                      <select id="fpFsFloorSelect" class="fp-fs-select" aria-label="Actieve verdieping">
+                        ${this._floorplans
+                          .map(
+                            (f) => `<option value="${this._escapeHtml(f.id)}" ${activeFloor.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)}</option>`
+                          )
+                          .join("")}
+                      </select>
+                      <span class="fp-fs-sep fp-desktop-only" aria-hidden="true"></span>
+                      <div class="fp-fs-tb-pair fp-desktop-only">
+                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
+                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
+                      </div>
+                    </div>
                     <div class="fp-fs-modes" role="group" aria-label="Bewerkingsmodus">
                       <button type="button" class="fp-fs-btn ${this._editorMode === "rooms" && !this._fpPanMode ? "active" : ""}" data-fs-mode="rooms" title="Kamers bewerken">Kamers</button>
                       <button type="button" class="fp-fs-btn ${this._editorMode === "draw" && !this._fpPanMode ? "active" : ""}" data-fs-mode="draw" title="Kamer tekenen">Tekenen</button>
@@ -5387,16 +5397,26 @@ class HomeContextPanel extends HTMLElement {
                       <button type="button" class="fp-fs-btn ${this._editorMode === "select" && !this._fpPanMode ? "active" : ""}" data-fs-mode="select" title="Selecteer voor prompt">Select</button>
                       <button type="button" class="fp-fs-btn ${this._fpPanMode ? "active" : ""}" id="fpFsPanBtn" title="Verschuif beeld">Pan</button>
                     </div>
-                    <span class="fp-fs-sep" aria-hidden="true"></span>
-                    <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
-                    <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
-                    <button type="button" class="fp-fs-btn" id="fpFsAiBtn" title="Kamers beschrijven en via LLM genereren">AI Kamers</button>
-                    <span class="fp-fs-sep" aria-hidden="true"></span>
-                    <button type="button" class="fp-fs-btn ${this._fpFsDrawerOpen ? "soft-active" : ""}" id="fpFsDrawerBtn" aria-pressed="${this._fpFsDrawerOpen ? "true" : "false"}">Eigenschappen</button>
-                    <span class="fp-fs-status" data-fp-save-status data-state="${this._escapeHtml(this._fpSaveState)}">${this._escapeHtml(this._getFpSaveStatusText())}</span>
-                    <button type="button" class="fp-fs-close" id="fpFsCloseBtn" title="Sluit volledig scherm (Esc)">Sluit <span class="fp-fs-esc">(Esc)</span></button>
-                  </div>
-                </div>`
+                    <div class="fp-fs-tb-group fp-fs-tb-right">
+                      <span class="fp-fs-meta">${fsDims.width_m}×${fsDims.depth_m}m · ${(activeFloor.rooms || []).length}k</span>
+                      <div class="fp-fs-tb-seg fp-desktop-only">
+                        <button type="button" class="fp-fs-btn ${this._fpQuickPromptCopied ? "soft-active" : ""}" id="fpFsPromptBtn" title="Kopieer de volledige plattegrond als prompt voor je LLM">${this._fpQuickPromptCopied ? "Gekopieerd" : "Prompt"}</button>
+                        <button type="button" class="fp-fs-btn" id="fpFsAiBtn" title="Importeer aangepaste JSON uit je LLM">Import</button>
+                      </div>
+                      <button type="button" class="fp-fs-btn ${this._fpFsDrawerOpen ? "soft-active" : ""}" id="fpFsDrawerBtn" aria-pressed="${this._fpFsDrawerOpen ? "true" : "false"}">Eigenschappen</button>
+                      <button type="button" class="fp-fs-close" id="fpFsCloseBtn" title="Sluit volledig scherm (Esc)">Sluit <span class="fp-fs-esc">(Esc)</span></button>
+                    </div>
+                  </header>
+                  ${
+                    this._fpAddFloorOpen
+                      ? `<div class="fp-inline-bar fp-fs-subbar hc-dock-top">
+                          <input type="text" id="newFloorNameInput" placeholder="Naam verdieping (bijv. Eerste verdieping)..." value="${this._escapeHtml(this._newFloorName)}" style="flex:1;min-width:180px;" />
+                          <button type="button" class="btn-primary" id="addFloorBtn">Toevoegen</button>
+                          <button type="button" class="btn-secondary" id="fpAddFloorCancelBtn">Sluit</button>
+                        </div>`
+                      : ""
+                  }`;
+                })()
               : ""
         }
 
@@ -5536,7 +5556,80 @@ class HomeContextPanel extends HTMLElement {
               : ""
           }
 
-          <div class="fp-layout">
+          <div class="fp-layout ${this._fpFullscreen ? `${this._fpFsLeftOpen ? "has-fs-left" : ""} ${this._fpFsDrawerOpen ? "has-fs-right" : ""}` : ""}">
+            ${
+              this._fpFullscreen && this._fpFsLeftOpen
+                ? `<aside class="fp-fs-left" aria-label="Structuur en invoegen">
+                    <div class="fp-side-tabs" role="tablist" aria-label="Linker zijbalk">
+                      <button type="button" class="fp-side-tab ${this._fpFsLeftTab === "structure" ? "active" : ""}" data-fp-fs-left-tab="structure" role="tab" aria-selected="${this._fpFsLeftTab === "structure"}">Structuur</button>
+                      <button type="button" class="fp-side-tab ${this._fpFsLeftTab === "insert" ? "active" : ""}" data-fp-fs-left-tab="insert" role="tab" aria-selected="${this._fpFsLeftTab === "insert"}">Invoegen</button>
+                    </div>
+                    <div class="fp-fs-left-scroll">
+                      ${
+                        this._fpFsLeftTab === "structure"
+                          ? `<div class="fp-fs-section">
+                              <div class="fp-fs-sec-label">Kamers (${(activeFloor.rooms || []).length})</div>
+                              ${
+                                (activeFloor.rooms || []).length === 0
+                                  ? `<p class="meta" style="margin:2px 0;font-size:11.5px;">Nog geen kamers. Open Invoegen om te starten.</p>`
+                                  : `<div class="fp-fs-tree">
+                                      ${(activeFloor.rooms || [])
+                                        .map((rm) => {
+                                          const isSel = this._selectedRoomId === rm.id;
+                                          const wStr = this._formatPhysSpan(rm.width, dims.width_m, dims.unit);
+                                          const hStr = this._formatPhysSpan(rm.height, dims.depth_m, dims.unit);
+                                          return `<button type="button" class="fp-fs-tree-item ${isSel ? "active" : ""}" data-fp-fs-select-room="${this._escapeHtml(rm.id)}">
+                                            <span class="fp-fs-tree-name">${this._escapeHtml(rm.area_name || rm.area_id || "Kamer")}${rm.locked ? " · Slot" : ""}</span>
+                                            <span class="fp-fs-tree-dims">${this._escapeHtml(wStr)}×${this._escapeHtml(hStr)}</span>
+                                          </button>`;
+                                        })
+                                        .join("")}
+                                    </div>`
+                              }
+                            </div>
+                            <div class="fp-fs-section fp-fs-section-sep">
+                              <div class="fp-fs-sec-label">Overzicht</div>
+                              <div class="fp-fs-stat-row"><span>Openingen</span><strong>${(activeFloor.openings || []).length}</strong></div>
+                              <div class="fp-fs-stat-row"><span>Apparaten</span><strong>${(activeFloor.devices || []).length}</strong></div>
+                              <div class="fp-fs-stat-row"><span>Meubilair</span><strong>${(activeFloor.furniture || []).length}</strong></div>
+                            </div>`
+                          : `<div class="fp-fs-section">
+                              <div class="fp-fs-sec-label">Ruimte &amp; wanden</div>
+                              <button type="button" class="btn-primary" id="fpFsAddRoomBtn" style="width:100%;justify-content:center;font-size:12px;padding:8px 10px;">+ Kamer toevoegen (vorm)</button>
+                              <div class="fp-fs-grid2">
+                                <button type="button" class="btn-secondary" data-fp-fs-opening="door" style="justify-content:center;font-size:11.5px;padding:7px 8px;">Deur</button>
+                                <button type="button" class="btn-secondary" data-fp-fs-opening="window" style="justify-content:center;font-size:11.5px;padding:7px 8px;">Raam</button>
+                              </div>
+                            </div>
+                            <div class="fp-fs-section fp-fs-section-sep">
+                              <div class="fp-fs-sec-label">Meubilair (optioneel)</div>
+                              <div class="fp-fs-grid2">
+                                ${this._getFurniturePresets()
+                                  .map(
+                                    (p) =>
+                                      `<button type="button" class="fp-fs-mini-btn" data-add-furn="${p.kind}">+ ${this._escapeHtml(p.label)}</button>`
+                                  )
+                                  .join("")}
+                              </div>
+                            </div>
+                            <div class="fp-fs-section fp-fs-section-sep">
+                              <div class="fp-fs-sec-label">Weergave</div>
+                              <label class="fp-fs-check"><span>Sfeerlicht</span><input type="checkbox" id="fpFsAmbientChk" ${this._fpAmbientLighting ? "checked" : ""} /></label>
+                              <label class="fp-fs-check"><span>Meubilair tonen</span><input type="checkbox" id="fpFsFurnLayerChk" ${this._fpShowFurnitureLayer ? "checked" : ""} /></label>
+                              <label class="fp-fs-check"><span>Snap (${dims.snap_step_cm} cm)</span><input type="checkbox" id="fpFsSnapChk" ${dims.snap_enabled ? "checked" : ""} /></label>
+                              <div class="fp-fs-grid2" style="margin-top:4px;">
+                                <button type="button" class="fp-fs-mini-btn ${this._fpShowOverlayPanel || activeFloor.bg_image ? "active" : ""}" id="fpFsOverlayBtn">Foto</button>
+                                <button type="button" class="fp-fs-mini-btn ${document.fullscreenElement ? "active" : ""}" id="fpFsBrowserBtn">Volledig</button>
+                              </div>
+                            </div>`
+                      }
+                    </div>
+                    <div class="fp-fs-left-foot">
+                      <button type="button" class="fp-fs-add-floor" id="fpFsAddFloorBtn">+ Verdieping toevoegen</button>
+                    </div>
+                  </aside>`
+                : ""
+            }
             <div class="fp-canvas-col">
               <div class="fp-scroll-viewport">
                 <div class="fp-zoom-stage" style="width:${this._fpFitStagePx > 0 ? `${Math.round((this._fpFitStagePx * this._fpZoomPct) / 100)}px` : `${this._fpZoomPct}%`};min-width:0;max-width:none;margin:auto;flex-shrink:0;">
@@ -5796,7 +5889,19 @@ class HomeContextPanel extends HTMLElement {
                         <button type="button" class="fp-tb-btn fp-tb-icon" id="fpZoomInBtn" aria-label="Zoom in">+</button>
                       </div>
                     </div>`
-                  : ""
+                  : `<footer class="fp-fs-bottombar" role="contentinfo">
+                      <span class="fp-fs-hint">Sleep kamers of hoekpunten · Ctrl+Z ongedaan maken · Esc sluiten</span>
+                      <div class="fp-fs-zoom-controls">
+                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomOutBtn" aria-label="Zoom uit">−</button>
+                        <span class="fp-fs-zoom-val">${this._fpZoomPct}%</span>
+                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomInBtn" aria-label="Zoom in">+</button>
+                        <span class="fp-fs-sep" aria-hidden="true"></span>
+                        <button type="button" class="fp-fs-btn ${this._fpZoomPct === 100 ? "soft-active" : ""}" id="fpFsFitBtn">Passend</button>
+                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="75">75%</button>
+                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="100">100%</button>
+                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="125">125%</button>
+                      </div>
+                    </footer>`
               }
             </div>
 
@@ -6039,44 +6144,6 @@ class HomeContextPanel extends HTMLElement {
                 </div>`
               : ""
           }
-          ${
-            this._fpFullscreen
-              ? `<div class="fp-fs-corner-bl hc-dock-top">
-                  <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomOutBtn" aria-label="Zoom uit">−</button>
-                  <span class="fp-fs-zoom-val">${this._fpZoomPct}%</span>
-                  <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomInBtn" aria-label="Zoom in">+</button>
-                  <span class="fp-fs-sep" aria-hidden="true"></span>
-                  <button type="button" class="fp-fs-btn" id="fpFsFitBtn">Passend</button>
-                </div>
-
-                <div class="fp-fs-corner-br">
-                  ${
-                    this._fpFsViewMenuOpen
-                      ? `<div class="fp-fs-popover hc-popover-up" role="menu" aria-label="Weergave-opties">
-                          <button type="button" class="fp-fs-menu-item ${this._fpAmbientLighting ? "active" : ""}" id="fpFsAmbientBtn" role="menuitemcheckbox" aria-checked="${this._fpAmbientLighting ? "true" : "false"}">
-                            <span>Sfeerlicht</span><span>${this._fpAmbientLighting ? "Aan" : "Uit"}</span>
-                          </button>
-                          <button type="button" class="fp-fs-menu-item ${this._fpShowFurniturePanel ? "active" : ""}" id="fpFsFurnBtn" role="menuitemcheckbox" aria-checked="${this._fpShowFurniturePanel ? "true" : "false"}">
-                            <span>Inrichting</span><span>${this._fpShowFurniturePanel ? "Open" : "Uit"}</span>
-                          </button>
-                          <button type="button" class="fp-fs-menu-item ${this._fpShowOverlayPanel ? "active" : ""}" id="fpFsOverlayBtn" role="menuitemcheckbox" aria-checked="${this._fpShowOverlayPanel ? "true" : "false"}">
-                            <span>Overtrekfoto</span><span>${this._fpShowOverlayPanel ? "Open" : activeFloor.bg_image ? "Actief" : "Uit"}</span>
-                          </button>
-                          <button type="button" class="fp-fs-menu-item ${dims.snap_enabled ? "active" : ""}" id="fpFsSnapBtn" role="menuitemcheckbox" aria-checked="${dims.snap_enabled ? "true" : "false"}">
-                            <span>Snap</span><span>${dims.snap_enabled ? `${dims.snap_step_cm} cm` : "Uit"}</span>
-                          </button>
-                          <div class="fp-fs-menu-sep" aria-hidden="true"></div>
-                          <button type="button" class="fp-fs-menu-item" id="fpFsBrowserBtn" role="menuitem">
-                            <span>Browserscherm</span><span>${document.fullscreenElement ? "Aan" : "Uit"}</span>
-                          </button>
-                        </div>`
-                      : ""
-                  }
-                  <button type="button" class="fp-fs-view-btn hc-dock-top ${this._fpFsViewMenuOpen ? "active" : ""}" id="fpFsViewMenuBtn" aria-expanded="${this._fpFsViewMenuOpen ? "true" : "false"}">
-                    Weergave
-                  </button>
-                </div>`
-              : ""
           }`;
               })()
         }
@@ -6476,36 +6543,199 @@ class HomeContextPanel extends HTMLElement {
           background: transparent;
           box-shadow: none;
           gap: 0;
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
           position: relative;
         }
-        .fp-fs-dock-wrap {
-          position: fixed;
-          top: calc(12px + env(safe-area-inset-top));
-          left: 0;
-          right: 0;
-          z-index: 930;
+        .fp-fs-topbar {
+          height: 48px;
+          flex-shrink: 0;
           display: flex;
-          justify-content: center;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
           padding: 0 12px;
-          pointer-events: none;
+          border-bottom: 1px solid var(--hc-border);
+          background: var(--hc-surface);
+          z-index: 930;
+          overflow-x: auto;
+          scrollbar-width: none;
         }
-        .fp-fs-dock {
-          pointer-events: auto;
+        .fp-fs-topbar::-webkit-scrollbar { display: none; }
+        .fp-fs-tb-group {
           display: flex;
           align-items: center;
           gap: 6px;
-          max-width: 100%;
-          overflow-x: auto;
-          scrollbar-width: none;
-          padding: 6px 10px;
-          border-radius: 16px;
-          border: 1px solid var(--hc-border-strong);
-          background: color-mix(in srgb, var(--hc-surface) 88%, transparent);
-          backdrop-filter: blur(14px);
-          -webkit-backdrop-filter: blur(14px);
-          box-shadow: 0 10px 32px rgba(0, 0, 0, 0.14);
+          flex-shrink: 0;
         }
-        .fp-fs-dock::-webkit-scrollbar { display: none; }
+        .fp-fs-tb-pair {
+          display: flex;
+          align-items: center;
+          gap: 2px;
+        }
+        .fp-fs-tb-seg {
+          display: inline-flex;
+          align-items: center;
+          border: 1px solid var(--hc-border);
+          border-radius: 8px;
+          padding: 1px;
+          gap: 1px;
+        }
+        .fp-fs-meta {
+          font-family: monospace;
+          font-size: 11px;
+          color: var(--hc-muted);
+          padding: 0 4px;
+          white-space: nowrap;
+        }
+        @media (max-width: 1200px) {
+          .fp-fs-meta { display: none; }
+        }
+        .fp-fs-bottombar {
+          height: 40px;
+          flex-shrink: 0;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 0 14px;
+          border-top: 1px solid var(--hc-border);
+          background: var(--hc-surface);
+        }
+        .fp-fs-hint {
+          font-size: 11px;
+          color: var(--hc-muted);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .fp-fs-zoom-controls {
+          display: flex;
+          align-items: center;
+          gap: 3px;
+          margin-left: auto;
+          flex-shrink: 0;
+        }
+        .fp-fs-zoom-preset {
+          font-family: monospace;
+          font-size: 11px;
+          color: var(--hc-muted);
+          padding: 4px 6px;
+        }
+        @media (max-width: 760px) {
+          .fp-fs-hint, .fp-fs-zoom-preset { display: none; }
+        }
+        .fp-fs-left {
+          width: 248px;
+          max-width: 85vw;
+          flex-shrink: 0;
+          display: flex;
+          flex-direction: column;
+          border-right: 1px solid var(--hc-border);
+          background: var(--hc-surface);
+          overflow: hidden;
+          z-index: 928;
+        }
+        .fp-fs-left-scroll {
+          flex: 1;
+          min-height: 0;
+          overflow-y: auto;
+          padding: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .fp-fs-left-foot {
+          flex-shrink: 0;
+          border-top: 1px solid var(--hc-border);
+          padding: 10px;
+        }
+        .fp-fs-add-floor {
+          width: 100%;
+          border: 1px dashed var(--hc-border-strong);
+          background: transparent;
+          color: var(--primary-text-color, #1e293b);
+          font-size: 12px;
+          font-weight: 500;
+          padding: 8px 10px;
+          border-radius: 8px;
+          cursor: pointer;
+          transition: border-color 140ms ease, color 140ms ease;
+        }
+        .fp-fs-add-floor:hover { border-color: var(--hc-accent); color: var(--hc-accent); }
+        .fp-fs-section { display: flex; flex-direction: column; gap: 8px; }
+        .fp-fs-section-sep { border-top: 1px solid var(--hc-border); padding-top: 12px; }
+        .fp-fs-sec-label {
+          font-size: 10.5px;
+          font-weight: 700;
+          letter-spacing: 0.05em;
+          text-transform: uppercase;
+          color: var(--hc-muted);
+        }
+        .fp-fs-tree { display: flex; flex-direction: column; gap: 3px; }
+        .fp-fs-tree-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          width: 100%;
+          border: 1px solid transparent;
+          background: transparent;
+          color: var(--primary-text-color, #1e293b);
+          font-size: 12px;
+          padding: 6px 8px;
+          border-radius: 8px;
+          cursor: pointer;
+          text-align: left;
+        }
+        .fp-fs-tree-item:hover { background: var(--hc-surface-hover); }
+        .fp-fs-tree-item.active {
+          background: var(--hc-accent-soft);
+          border-color: var(--hc-accent-border);
+          color: var(--hc-accent);
+          font-weight: 600;
+        }
+        .fp-fs-tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .fp-fs-tree-dims { font-family: monospace; font-size: 10.5px; opacity: 0.72; flex-shrink: 0; }
+        .fp-fs-stat-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          font-size: 12px;
+          color: var(--hc-muted);
+        }
+        .fp-fs-stat-row strong { color: var(--primary-text-color, #1e293b); font-family: monospace; }
+        .fp-fs-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .fp-fs-mini-btn {
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: var(--primary-text-color, #1e293b);
+          font-size: 11px;
+          font-weight: 500;
+          padding: 6px 7px;
+          border-radius: 8px;
+          cursor: pointer;
+          text-align: center;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .fp-fs-mini-btn:hover { border-color: var(--hc-accent); }
+        .fp-fs-mini-btn.active {
+          background: var(--hc-accent-soft);
+          border-color: var(--hc-accent-border);
+          color: var(--hc-accent);
+          font-weight: 600;
+        }
+        .fp-fs-check {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .fp-fs-check input { accent-color: var(--hc-accent); }
         .fp-fs-select {
           height: 30px;
           max-width: 150px;
@@ -7641,7 +7871,7 @@ class HomeContextPanel extends HTMLElement {
           color: var(--secondary-text-color, #64748b);
           font-variant-numeric: tabular-nums;
         }
-        /* v0.5.0 beta calm Manage & single-viewport 2D editor styles */
+        /* v1.0.0 calm Manage & fullscreen 2D editor styles */
         .hc-inline-notice {
           display: flex;
           justify-content: space-between;
@@ -8940,17 +9170,21 @@ class HomeContextPanel extends HTMLElement {
         }
         .flow.fp-fullscreen .fp-layout {
           display: flex;
-          flex-direction: column;
+          flex-direction: row;
           flex: 1;
           min-height: 0;
-          height: 100%;
+          height: calc(100dvh - 48px);
           position: relative;
+          gap: 0;
+          overflow: hidden;
         }
-        .flow.fp-fullscreen .fp-layout > div:first-child {
+        .flow.fp-fullscreen .fp-canvas-col {
           display: flex;
           flex-direction: column;
           flex: 1;
+          min-width: 0;
           min-height: 0;
+          background: color-mix(in srgb, var(--primary-background-color, #eef1f5) 92%, #000000 4%);
         }
         .flow.fp-fullscreen .fp-scroll-viewport {
           flex: 1;
@@ -8959,7 +9193,7 @@ class HomeContextPanel extends HTMLElement {
           border: 0;
           border-radius: 0;
           background: transparent;
-          padding: 72px 24px 80px !important;
+          padding: 20px 24px !important;
           display: flex;
           flex-direction: column;
           overflow: auto;
@@ -8975,21 +9209,36 @@ class HomeContextPanel extends HTMLElement {
         }
         .flow.fp-fullscreen .fp-sidebar.is-open {
           display: flex;
-          position: fixed;
-          top: calc(70px + env(safe-area-inset-top));
-          right: 14px;
-          bottom: calc(72px + env(safe-area-inset-bottom));
-          width: 320px;
-          max-width: 90vw;
+          flex-direction: column;
+          width: 292px;
+          flex-shrink: 0;
+          height: 100%;
           overflow-y: auto;
-          z-index: 935;
           padding: 12px;
-          border-radius: 16px;
-          border: 1px solid var(--hc-border-strong);
-          background: color-mix(in srgb, var(--hc-surface) 92%, transparent);
-          backdrop-filter: blur(16px);
-          -webkit-backdrop-filter: blur(16px);
-          box-shadow: 0 18px 46px rgba(0, 0, 0, 0.24);
+          border: 0;
+          border-left: 1px solid var(--hc-border);
+          border-radius: 0;
+          background: var(--hc-surface);
+          box-shadow: none;
+          z-index: 928;
+        }
+        @media (max-width: 1023px) {
+          .flow.fp-fullscreen .fp-fs-left {
+            position: fixed;
+            top: 48px;
+            bottom: 0;
+            left: 0;
+            box-shadow: 0 18px 46px rgba(0, 0, 0, 0.24);
+          }
+          .flow.fp-fullscreen .fp-sidebar.is-open {
+            position: fixed;
+            top: 48px;
+            bottom: 0;
+            right: 0;
+            width: 300px;
+            max-width: 90vw;
+            box-shadow: 0 18px 46px rgba(0, 0, 0, 0.24);
+          }
         }
         .fp-ruler-x {
           display: flex;
@@ -9428,7 +9677,7 @@ class HomeContextPanel extends HTMLElement {
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/></svg>
               </span>
               <span class="brand-title">HomeContext</span>
-              <span class="brand-beta-badge">0.5.0 beta</span>
+              <span class="brand-beta-badge">1.0.0</span>
             </div>
           </div>
 
@@ -10385,7 +10634,7 @@ class HomeContextPanel extends HTMLElement {
 
   _exitFpFullscreen() {
     this._fpFsDrawerOpen = false;
-    this._fpFsViewMenuOpen = false;
+    this._fpFsLeftOpen = false;
     this._fpFullscreen = false;
     try {
       if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
@@ -10396,6 +10645,7 @@ class HomeContextPanel extends HTMLElement {
       // Ignore sandboxed fullscreen restrictions
     }
     this._render();
+    requestAnimationFrame(() => this._syncFpFitStage());
   }
 
   _bindFloorplanEvents() {
@@ -10405,14 +10655,60 @@ class HomeContextPanel extends HTMLElement {
     });
 
     this.shadowRoot.getElementById("toggleFpFullscreenBtn")?.addEventListener("click", () => {
-      this._fpFsDrawerOpen = false;
-      this._fpFsViewMenuOpen = false;
+      const isDesktop = typeof window !== "undefined" ? window.innerWidth >= 1024 : true;
+      this._fpFsLeftOpen = isDesktop;
+      this._fpFsDrawerOpen = isDesktop;
       this._fpFullscreen = true;
       this._render();
+      requestAnimationFrame(() => this._syncFpFitStage());
     });
 
     this.shadowRoot.getElementById("fpFsCloseBtn")?.addEventListener("click", () => {
       this._exitFpFullscreen();
+    });
+
+    this.shadowRoot.getElementById("fpFsLeftBtn")?.addEventListener("click", () => {
+      this._fpFsLeftOpen = !this._fpFsLeftOpen;
+      this._render();
+      requestAnimationFrame(() => this._syncFpFitStage());
+    });
+
+    this.shadowRoot.querySelectorAll("[data-fp-fs-left-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._fpFsLeftTab = btn.getAttribute("data-fp-fs-left-tab") || "structure";
+        this._render();
+      });
+    });
+
+    this.shadowRoot.querySelectorAll("[data-fp-fs-select-room]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._selectedRoomId = btn.getAttribute("data-fp-fs-select-room") || null;
+        this._selectedDeviceId = null;
+        this._fpSidebarTab = "inspect";
+        if (typeof window !== "undefined" && window.innerWidth >= 1024) {
+          this._fpFsDrawerOpen = true;
+        }
+        this._render();
+      });
+    });
+
+    this.shadowRoot.getElementById("fpFsAddRoomBtn")?.addEventListener("click", () => {
+      this._fpRoomPresetModalOpen = true;
+      this._render();
+    });
+
+    this.shadowRoot.querySelectorAll("[data-fp-fs-opening]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._fpPanMode = false;
+        this._fpOpeningKind = btn.getAttribute("data-fp-fs-opening") || "door";
+        this._editorMode = "openings";
+        this._render();
+      });
+    });
+
+    this.shadowRoot.getElementById("fpFsAddFloorBtn")?.addEventListener("click", () => {
+      this._fpAddFloorOpen = !this._fpAddFloorOpen;
+      this._render();
     });
 
     this.shadowRoot.getElementById("fpFsFloorSelect")?.addEventListener("change", (e) => {
@@ -10422,6 +10718,7 @@ class HomeContextPanel extends HTMLElement {
       this._selectedDeviceId = null;
       this._armedEntityId = null;
       this._render();
+      requestAnimationFrame(() => this._syncFpFitStage());
     });
 
     this.shadowRoot.querySelectorAll("[data-fs-mode]").forEach((btn) => {
@@ -10439,9 +10736,35 @@ class HomeContextPanel extends HTMLElement {
 
     this.shadowRoot.getElementById("fpFsUndoBtn")?.addEventListener("click", () => this._undoFp());
     this.shadowRoot.getElementById("fpFsRedoBtn")?.addEventListener("click", () => this._redoFp());
+    this.shadowRoot.getElementById("fpFsPromptBtn")?.addEventListener("click", async () => {
+      const fl = this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0] || null;
+      if (!fl) return;
+      const prompt = this._buildFloorplanLayoutPrompt(this._fpAiDescription, fl);
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+        await navigator.clipboard.writeText(prompt);
+        this._fpQuickPromptCopied = true;
+        this._render();
+        window.setTimeout(() => {
+          this._fpQuickPromptCopied = false;
+          const b = this.shadowRoot?.getElementById("fpFsPromptBtn");
+          if (b) {
+            b.classList.remove("soft-active");
+            b.textContent = "Prompt";
+          }
+        }, 2000);
+      } catch {
+        this._fpShowPromptPreview = true;
+        this._fpAiApplyMode = (fl.rooms || []).length > 0 ? "replace" : "append";
+        this._fpAiModalOpen = true;
+        this._render();
+      }
+    });
     this.shadowRoot.getElementById("fpFsAiBtn")?.addEventListener("click", () => {
-      this._fpFsViewMenuOpen = false;
+      const fl = this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0] || null;
       this._fpAiCopied = false;
+      this._fpShowPromptPreview = false;
+      this._fpAiApplyMode = (fl?.rooms || []).length > 0 ? "replace" : "append";
       this._fpAiModalOpen = true;
       this._render();
     });
@@ -10449,11 +10772,13 @@ class HomeContextPanel extends HTMLElement {
     this.shadowRoot.getElementById("fpFsDrawerBtn")?.addEventListener("click", () => {
       this._fpFsDrawerOpen = !this._fpFsDrawerOpen;
       this._render();
+      requestAnimationFrame(() => this._syncFpFitStage());
     });
 
     this.shadowRoot.getElementById("fpFsDrawerCloseBtn")?.addEventListener("click", () => {
       this._fpFsDrawerOpen = false;
       this._render();
+      requestAnimationFrame(() => this._syncFpFitStage());
     });
 
     this.shadowRoot.getElementById("fpFsZoomOutBtn")?.addEventListener("click", () => {
@@ -10466,41 +10791,46 @@ class HomeContextPanel extends HTMLElement {
       this._render();
     });
 
+    this.shadowRoot.querySelectorAll("[data-fp-fs-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pct = Number(btn.getAttribute("data-fp-fs-zoom")) || 100;
+        this._fpZoomPct = pct;
+        this._render();
+        requestAnimationFrame(() => this._syncFpFitStage());
+      });
+    });
+
     this.shadowRoot.getElementById("fpFsFitBtn")?.addEventListener("click", () => {
       this._fpZoomPct = 100;
       this._render();
-      const vp = this.shadowRoot?.querySelector(".fp-scroll-viewport");
-      if (vp) vp.scrollTo({ top: 0, left: 0, behavior: "smooth" });
+      requestAnimationFrame(() => {
+        this._syncFpFitStage();
+        const vp = this.shadowRoot?.querySelector(".fp-scroll-viewport");
+        if (vp) vp.scrollTo({ top: 0, left: 0, behavior: "smooth" });
+      });
     });
 
-    this.shadowRoot.getElementById("fpFsViewMenuBtn")?.addEventListener("click", () => {
-      this._fpFsViewMenuOpen = !this._fpFsViewMenuOpen;
+    this.shadowRoot.getElementById("fpFsAmbientChk")?.addEventListener("change", (e) => {
+      this._fpAmbientLighting = Boolean(e.target.checked);
       this._render();
     });
 
-    this.shadowRoot.getElementById("fpFsAmbientBtn")?.addEventListener("click", () => {
-      this._fpAmbientLighting = !this._fpAmbientLighting;
+    this.shadowRoot.getElementById("fpFsFurnLayerChk")?.addEventListener("change", (e) => {
+      this._fpShowFurnitureLayer = Boolean(e.target.checked);
       this._render();
     });
 
-    this.shadowRoot.getElementById("fpFsFurnBtn")?.addEventListener("click", () => {
-      this._fpShowOverlayPanel = false;
-      this._fpShowFurniturePanel = !this._fpShowFurniturePanel;
+    this.shadowRoot.getElementById("fpFsSnapChk")?.addEventListener("change", (e) => {
+      const fl = this._floorplans.find((f) => f.id === this._activeFloorId);
+      if (!fl) return;
+      fl.snap_enabled = Boolean(e.target.checked);
+      this._markFpDirty();
       this._render();
     });
 
     this.shadowRoot.getElementById("fpFsOverlayBtn")?.addEventListener("click", () => {
       this._fpShowFurniturePanel = false;
       this._fpShowOverlayPanel = !this._fpShowOverlayPanel;
-      this._render();
-    });
-
-    this.shadowRoot.getElementById("fpFsSnapBtn")?.addEventListener("click", () => {
-      const fl = this._floorplans.find((f) => f.id === this._activeFloorId);
-      if (!fl) return;
-      const cur = this._getFloorDims(fl);
-      fl.snap_enabled = !cur.snap_enabled;
-      this._markFpDirty();
       this._render();
     });
 
@@ -10516,7 +10846,6 @@ class HomeContextPanel extends HTMLElement {
       } catch {
         // Ignore sandboxed fullscreen restrictions
       }
-      this._fpFsViewMenuOpen = false;
       this._render();
     });
 
