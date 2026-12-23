@@ -751,6 +751,7 @@ async def ws_delete_description(
     {
         vol.Required("type"): f"{DOMAIN}/save_settings",
         vol.Optional("custom_cards"): [str],
+        vol.Optional("ignored_entity_ids"): [str],
         vol.Optional("hide_diagnostic_entities"): bool,
         vol.Optional("mask_sensitive_attributes"): bool,
         vol.Optional("include_enriched_descriptions"): bool,
@@ -772,6 +773,7 @@ async def ws_save_settings(
         k: msg[k]
         for k in (
             "custom_cards",
+            "ignored_entity_ids",
             "hide_diagnostic_entities",
             "mask_sensitive_attributes",
             "include_enriched_descriptions",

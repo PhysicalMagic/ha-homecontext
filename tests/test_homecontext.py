@@ -262,6 +262,28 @@ class HomeContextBackendTests(unittest.TestCase):
             ["binary_sensor.hal_beweging", "light.woonkamer_plafond", "scene.filmavond"],
         )
 
+    def test_update_settings_normalizes_ignored_entity_ids(self) -> None:
+        import asyncio
+
+        store = storage_mod.HomeContextStore(None)
+        updated = asyncio.run(
+            store.async_update_settings(
+                {
+                    "ignored_entity_ids": [
+                        " scene.tuya_oud ",
+                        "automation.oud",
+                        "scene.tuya_oud",
+                        "",
+                        "   ",
+                    ]
+                }
+            )
+        )
+        self.assertEqual(
+            updated["ignored_entity_ids"],
+            ["automation.oud", "scene.tuya_oud"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

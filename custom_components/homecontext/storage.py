@@ -20,6 +20,7 @@ DEFAULT_STORAGE_DATA: dict[str, Any] = {
     "floorplans": [],
     "settings": {
         "custom_cards": [],
+        "ignored_entity_ids": [],
         "hide_diagnostic_entities": True,
         "mask_sensitive_attributes": True,
         "include_enriched_descriptions": True,
@@ -416,6 +417,16 @@ class HomeContextStore:
                     seen.add(name.lower())
                     cards.append(name)
             current["custom_cards"] = cards
+
+        if "ignored_entity_ids" in patch and isinstance(patch["ignored_entity_ids"], list):
+            seen_ignored: set[str] = set()
+            ignored: list[str] = []
+            for item_id in patch["ignored_entity_ids"]:
+                eid = str(item_id).strip()
+                if eid and eid not in seen_ignored:
+                    seen_ignored.add(eid)
+                    ignored.append(eid)
+            current["ignored_entity_ids"] = sorted(ignored)
 
         for bool_key in (
             "hide_diagnostic_entities",

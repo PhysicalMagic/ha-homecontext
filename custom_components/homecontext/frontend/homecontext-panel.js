@@ -194,6 +194,8 @@ class HomeContextPanel extends HTMLElement {
     this._manageStep = 1; // 1 | 2 | 3 | 4
     this._manageDir = "fwd"; // "fwd" | "back"
     this._savedDescSearch = "";
+    this._manageShowIgnored = false;
+    this._ignoredEntityIds = new Set();
     this._relatedOpen = false;
     this._lastTabRect = null;
 
@@ -301,8 +303,8 @@ class HomeContextPanel extends HTMLElement {
     this._fpZoomPct = 100;
     this._fpFitStagePx = 0;
     this._fpFullscreen = false;
-    this._fpFsDrawerOpen = false;
-    this._fpFsLeftOpen = false;
+    this._fpFsDrawerOpen = typeof window === "undefined" ? true : window.innerWidth >= 1024;
+    this._fpFsLeftOpen = typeof window === "undefined" ? true : window.innerWidth >= 1024;
     this._fpFsLeftTab = "structure"; // "structure" | "insert"
     this._fpViewMenuOpen = false;
     this._fpAddFloorOpen = false;
@@ -492,10 +494,25 @@ class HomeContextPanel extends HTMLElement {
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     if (!prefersReduced && typeof document.startViewTransition === "function") {
-      document.startViewTransition(() => fn());
-    } else {
-      fn();
+      try {
+        const vt = document.startViewTransition(() => {
+          fn();
+        });
+        if (vt?.finished && typeof vt.finished.catch === "function") {
+          vt.finished.catch(() => {});
+        }
+        if (vt?.updateCallbackDone && typeof vt.updateCallbackDone.catch === "function") {
+          vt.updateCallbackDone.catch(() => {});
+        }
+        if (vt?.ready && typeof vt.ready.catch === "function") {
+          vt.ready.catch(() => {});
+        }
+        return;
+      } catch {
+        // Fall through to direct render if browser rejects overlapping view transitions
+      }
     }
+    fn();
   }
 
   _captureTabRect() {
@@ -578,6 +595,11 @@ class HomeContextPanel extends HTMLElement {
       this._includeNoise = settings.hide_diagnostic_entities === false;
       this._maskSensitive = settings.mask_sensitive_attributes !== false;
       this._includeEnriched = settings.include_enriched_descriptions !== false;
+      this._ignoredEntityIds = new Set(
+        Array.isArray(settings.ignored_entity_ids)
+          ? settings.ignored_entity_ids.map((id) => String(id).trim()).filter(Boolean)
+          : []
+      );
 
       await this._loadHaEntitiesAndDashboards();
     } catch (err) {
@@ -634,6 +656,11 @@ class HomeContextPanel extends HTMLElement {
       this._includeNoise = settings.hide_diagnostic_entities === false;
       this._maskSensitive = settings.mask_sensitive_attributes !== false;
       this._includeEnriched = settings.include_enriched_descriptions !== false;
+      if (Array.isArray(settings.ignored_entity_ids)) {
+        this._ignoredEntityIds = new Set(
+          settings.ignored_entity_ids.map((id) => String(id).trim()).filter(Boolean)
+        );
+      }
       this._statusMessage = "Instellingen opgeslagen in Home Assistant.";
       this._outputDirty = false;
       this._rebuildOutput();
@@ -641,6 +668,29 @@ class HomeContextPanel extends HTMLElement {
     } catch (err) {
       console.error("Saving settings failed:", err);
     }
+  }
+
+  _isIgnoredEntity(entityId) {
+    if (!entityId || !this._ignoredEntityIds) return false;
+    return this._ignoredEntityIds.has(String(entityId).trim());
+  }
+
+  async _toggleIgnoreEntity(entityId) {
+    const cleanId = String(entityId || "").trim();
+    if (!cleanId) return;
+    const next = new Set(this._ignoredEntityIds || []);
+    const willIgnore = !next.has(cleanId);
+    if (willIgnore) next.add(cleanId);
+    else next.delete(cleanId);
+    this._ignoredEntityIds = next;
+    this._feedbackExportPrompt = "";
+    this._gwPreparedPrompt = "";
+    this._render();
+    await this._saveSettings({ ignored_entity_ids: Array.from(next).sort() });
+    this._statusMessage = willIgnore
+      ? `${cleanId} verplaatst naar Genegeerd en telt niet meer mee als ontbrekend.`
+      : `${cleanId} teruggezet vanuit Genegeerd.`;
+    this._render();
   }
 
   async _fetchYamlForMeta(key, itemMeta) {
@@ -3055,7 +3105,9 @@ class HomeContextPanel extends HTMLElement {
         : this._feedbackCategory === "scripts"
           ? "script"
           : "scene";
-    let candidates = this._entities.filter((e) => e.domain === domain);
+    let candidates = this._entities.filter(
+      (e) => e.domain === domain && !this._isIgnoredEntity(e.entity_id)
+    );
     if (this._feedbackOnlyMissing) {
       candidates = candidates.filter((e) => !this._descriptions[e.entity_id]);
     }
@@ -3332,6 +3384,17 @@ class HomeContextPanel extends HTMLElement {
     return `${trimmed}${note}`;
   }
 
+  _isNoiseEntity(entity) {
+    if (!entity) return true;
+    if (entity.is_noise === true) return true;
+    const cat = String(entity.entity_category || "").toLowerCase();
+    if (cat === "diagnostic" || cat === "config") return true;
+    const id = String(entity.entity_id || "").toLowerCase();
+    return /(_linkquality|_rssi|_lqi|_update_available|_last_seen|_uptime|_ip_address|_mac_address|_ssid|_bssid|_signal_strength|_restart|_identify)$/.test(
+      id
+    );
+  }
+
   _isContextBuildable(entity) {
     if (!entity || this._isNoiseEntity(entity)) return false;
     const allowed = new Set([
@@ -3345,7 +3408,9 @@ class HomeContextPanel extends HTMLElement {
   _computeContextCoverage() {
     const devDomains = new Set(["light", "switch", "climate", "cover", "fan", "media_player", "lock", "vacuum", "sensor", "binary_sensor"]);
     const logicDomains = new Set(["automation", "script", "scene"]);
-    const buildable = (this._entities || []).filter((e) => this._isContextBuildable(e));
+    const buildable = (this._entities || []).filter(
+      (e) => this._isContextBuildable(e) && !this._isIgnoredEntity(e.entity_id)
+    );
     const done = buildable.filter((e) => Boolean((this._descriptions[e.entity_id] || "").trim())).length;
     const devices = buildable.filter((e) => devDomains.has(e.domain));
     const devicesDone = devices.filter((e) => Boolean((this._descriptions[e.entity_id] || "").trim())).length;
@@ -3369,7 +3434,9 @@ class HomeContextPanel extends HTMLElement {
   _getGwContextCandidates() {
     const devDomains = new Set(["light", "switch", "climate", "cover", "fan", "media_player", "lock", "vacuum"]);
     const sensorDomains = new Set(["sensor", "binary_sensor"]);
-    let pool = (this._entities || []).filter((e) => this._isContextBuildable(e));
+    let pool = (this._entities || []).filter(
+      (e) => this._isContextBuildable(e) && !this._isIgnoredEntity(e.entity_id)
+    );
     const cat = this._gwContextCat || "all_missing";
     if (cat === "devices") pool = pool.filter((e) => devDomains.has(e.domain));
     else if (cat === "sensors") pool = pool.filter((e) => sensorDomains.has(e.domain));
@@ -3411,10 +3478,10 @@ class HomeContextPanel extends HTMLElement {
   _buildGwContextPrompt(batch) {
     if (!batch || batch.length === 0) return "";
     const logicDomains = new Set(["automation", "script", "scene"]);
-    const spatialMap = this._buildDeviceSpatialMap ? this._buildDeviceSpatialMap() : {};
+    const spatialMap = this._buildSpatialMap ? this._buildSpatialMap() : new Map();
     const blocks = batch.map((item) => {
       const note = this._gwUserNotes[item.entity_id] || {};
-      const spatial = spatialMap[item.entity_id];
+      const spatial = spatialMap instanceof Map ? spatialMap.get(item.entity_id) : null;
       const areaLabel = (note.area || "").trim() || spatial?.area_name || item.area_name || "Onbekend";
       const currentDesc = (this._descriptions[item.entity_id] || "").trim();
       const lines = [
@@ -3646,12 +3713,14 @@ class HomeContextPanel extends HTMLElement {
     };
 
     const currentPrompt =
-      this._gwPreparedPrompt ||
-      (this._gwGoal === "floorplan" && activeFloor
-        ? this._ensureCodeBlockNote(this._buildFloorplanLayoutPrompt(this._gwWish, activeFloor), "json")
-        : this._gwGoal === "descriptions"
-          ? this._buildGwContextPrompt(ctxBatch)
-          : this._buildGwRound1Prompt(activeGoal.title));
+      step === 3
+        ? this._gwPreparedPrompt ||
+          (this._gwGoal === "floorplan" && activeFloor
+            ? this._ensureCodeBlockNote(this._buildFloorplanLayoutPrompt(this._gwWish, activeFloor), "json")
+            : this._gwGoal === "descriptions"
+              ? this._buildGwContextPrompt(ctxBatch)
+              : this._buildGwRound1Prompt(activeGoal.title))
+        : "";
     const tokenEstimate = Math.ceil((currentPrompt || "").length / 4);
     const round2Prompt = isTwoRound && step === 4 ? this._buildGwRound2Prompt() : "";
     const round2Tokens = Math.ceil((round2Prompt || "").length / 4);
@@ -4734,10 +4803,13 @@ class HomeContextPanel extends HTMLElement {
       { id: "scenes", label: "Scenes", domain: "scene" },
     ];
     const activeCat = catDefs.find((c) => c.id === this._feedbackCategory) || catDefs[0];
-    const totalInCat = this._entities.filter((e) => e.domain === activeCat.domain);
+    const allInCatRaw = this._entities.filter((e) => e.domain === activeCat.domain);
+    const totalInCat = allInCatRaw.filter((e) => !this._isIgnoredEntity(e.entity_id));
+    const ignoredInCat = allInCatRaw.filter((e) => this._isIgnoredEntity(e.entity_id));
     const missingInCat = totalInCat.filter((e) => !this._descriptions[e.entity_id]);
     const targetCount = this._feedbackOnlyMissing ? missingInCat.length : totalInCat.length;
     const totalPlacedDevices = this._floorplans.reduce((acc, f) => acc + (f.devices?.length || 0), 0);
+    const allIgnoredIds = Array.from(this._ignoredEntityIds || []).sort();
     const step = this._manageStep || 1;
     const dirClass = this._manageDir === "back" ? "hc-wiz-enter-back" : "hc-wiz-enter-fwd";
 
@@ -4767,7 +4839,7 @@ class HomeContextPanel extends HTMLElement {
       {
         num: 4,
         label: "Opgeslagen",
-        sub: `${descEntries.length} items`,
+        sub: allIgnoredIds.length > 0 ? `${descEntries.length} · ${allIgnoredIds.length} genegeerd` : `${descEntries.length} items`,
         done: false,
       },
     ];
@@ -4777,6 +4849,11 @@ class HomeContextPanel extends HTMLElement {
     const filteredSaved = descEntries.filter(
       ([id, text]) => !q || `${id} ${text}`.toLowerCase().includes(q)
     );
+    const visibleCatItems = this._manageShowIgnored
+      ? ignoredInCat
+      : this._feedbackOnlyMissing
+        ? missingInCat
+        : totalInCat;
 
     let stepBodyHtml = "";
     if (step === 1) {
@@ -4784,19 +4861,25 @@ class HomeContextPanel extends HTMLElement {
         <div class="mg-step-body">
           <div>
             <h3 class="mg-heading">Kies wat je wilt samenvatten</h3>
-            <p class="mg-sub">Selecteer een onderdeel. Je krijgt daarna één kant-en-klare prompt voor ChatGPT, Gemini of Claude — zonder API-sleutel.</p>
+            <p class="mg-sub">Selecteer een onderdeel. Items die je niet gebruikt kun je negeren, zodat ze niet als ontbrekend blijven staan.</p>
           </div>
 
           <div class="mg-cat-grid" role="group" aria-label="Categorie kiezen">
             ${catDefs
               .map((cat) => {
-                const allItems = this._entities.filter((e) => e.domain === cat.domain);
-                const missItems = allItems.filter((e) => !this._descriptions[e.entity_id]);
+                const rawItems = this._entities.filter((e) => e.domain === cat.domain);
+                const activeItems = rawItems.filter((e) => !this._isIgnoredEntity(e.entity_id));
+                const ignCount = rawItems.length - activeItems.length;
+                const missItems = activeItems.filter((e) => !this._descriptions[e.entity_id]);
                 const active = this._feedbackCategory === cat.id;
+                const subText =
+                  missItems.length === 0
+                    ? `Alle ${activeItems.length} klaar${ignCount > 0 ? ` · ${ignCount} genegeerd` : ""}`
+                    : `${missItems.length} van ${activeItems.length} ontbreekt${ignCount > 0 ? ` · ${ignCount} genegeerd` : ""}`;
                 return `
                   <button type="button" class="mg-cat-card ${active ? "active" : ""}" data-fb-cat="${cat.id}" aria-pressed="${active ? "true" : "false"}">
                     <span class="mg-cat-title">${this._escapeHtml(cat.label)}</span>
-                    <span class="mg-cat-sub">${missItems.length === 0 ? `Alle ${allItems.length} klaar` : `${missItems.length} van ${allItems.length} ontbreekt`}</span>
+                    <span class="mg-cat-sub">${this._escapeHtml(subText)}</span>
                   </button>`;
               })
               .join("")}
@@ -4804,26 +4887,50 @@ class HomeContextPanel extends HTMLElement {
 
           <div class="mg-list-block">
             <div class="mg-list-head">
-              <span class="mg-list-title">${this._escapeHtml(activeCat.label)} (${totalInCat.length})</span>
-              <label class="toggle-check" style="font-size:12px;">
-                <input type="checkbox" id="fbOnlyMissing" ${this._feedbackOnlyMissing ? "checked" : ""} />
-                Alleen zonder uitleg (${missingInCat.length})
-              </label>
+              <span class="mg-list-title">${this._manageShowIgnored ? `Genegeerde ${this._escapeHtml(activeCat.label.toLowerCase())} (${ignoredInCat.length})` : `${this._escapeHtml(activeCat.label)} (${totalInCat.length})`}</span>
+              <div class="mg-head-controls">
+                ${
+                  !this._manageShowIgnored
+                    ? `<label class="toggle-check" style="font-size:12px;">
+                        <input type="checkbox" id="fbOnlyMissing" ${this._feedbackOnlyMissing ? "checked" : ""} />
+                        Alleen zonder uitleg (${missingInCat.length})
+                      </label>`
+                    : ""
+                }
+                <button type="button" class="mg-filter-toggle ${this._manageShowIgnored ? "active" : ""}" id="fbShowIgnoredToggle" aria-pressed="${this._manageShowIgnored ? "true" : "false"}">
+                  ${this._manageShowIgnored ? "Terug naar actief" : `Genegeerd (${ignoredInCat.length})`}
+                </button>
+              </div>
             </div>
             ${
-              totalInCat.length === 0
-                ? `<p class="mg-empty-inline">Geen ${this._escapeHtml(activeCat.label.toLowerCase())} gevonden.</p>`
+              visibleCatItems.length === 0
+                ? `<p class="mg-empty-inline">${
+                    this._manageShowIgnored
+                      ? `Geen genegeerde ${this._escapeHtml(activeCat.label.toLowerCase())}.`
+                      : this._feedbackOnlyMissing && totalInCat.length > 0
+                        ? `Alle actieve ${this._escapeHtml(activeCat.label.toLowerCase())} hebben een samenvatting.`
+                        : `Geen ${this._escapeHtml(activeCat.label.toLowerCase())} gevonden.`
+                  }</p>`
                 : `<div class="mg-rows mg-scroll-list">
-                    ${totalInCat
+                    ${visibleCatItems
                       .map((ent) => {
                         const existingDesc = this._descriptions[ent.entity_id];
+                        const isIgnored = this._isIgnoredEntity(ent.entity_id);
                         return `
                           <div class="mg-row">
                             <div class="mg-row-main">
                               <span class="mg-row-name">${this._escapeHtml(ent.name || ent.entity_id)}</span>
-                              <span class="mg-row-desc ${existingDesc ? "" : "missing"}">${this._escapeHtml(existingDesc || "Nog geen samenvatting")}</span>
+                              <span class="mg-row-desc ${existingDesc ? "" : "missing"}">${this._escapeHtml(isIgnored ? "Genegeerd voor samenvattingen" : existingDesc || "Nog geen samenvatting")}</span>
                             </div>
-                            <span class="mg-row-status ${existingDesc ? "done" : ""}">${existingDesc ? "Klaar" : "Ontbreekt"}</span>
+                            <div class="mg-row-actions">
+                              ${
+                                isIgnored
+                                  ? `<span class="mg-row-status">Genegeerd</span>
+                                     <button type="button" class="mg-ignore-btn restore" data-toggle-ignore="${this._escapeHtml(ent.entity_id)}">Terugzetten</button>`
+                                  : `<span class="mg-row-status ${existingDesc ? "done" : ""}">${existingDesc ? "Klaar" : "Ontbreekt"}</span>
+                                     <button type="button" class="mg-ignore-btn" data-toggle-ignore="${this._escapeHtml(ent.entity_id)}" title="Verberg uit ontbrekende samenvattingen">Negeer</button>`
+                              }
+                            </div>
                           </div>`;
                       })
                       .join("")}
@@ -5003,6 +5110,35 @@ class HomeContextPanel extends HTMLElement {
                       .join("")}
                   </div>`
           }
+
+          <div class="mg-sub-block mg-divider-top">
+            <div class="mg-list-head">
+              <div>
+                <h4 class="mg-list-title">Genegeerde items (${allIgnoredIds.length})</h4>
+                <p class="mg-row-desc">Items hieronder tellen niet mee als ontbrekend in Beheer en Start.</p>
+              </div>
+            </div>
+            ${
+              allIgnoredIds.length === 0
+                ? `<p class="mg-empty-inline">Geen genegeerde items.</p>`
+                : `<div class="mg-rows mg-border-y mg-scroll-list">
+                    ${allIgnoredIds
+                      .map((id) => {
+                        const ent = this._entities.find((e) => e.entity_id === id);
+                        const label = ent?.name || id;
+                        return `
+                          <div class="mg-row">
+                            <div class="mg-row-main">
+                              <span class="mg-row-name">${this._escapeHtml(label)}</span>
+                              <code class="mg-code">${this._escapeHtml(id)}</code>
+                            </div>
+                            <button type="button" class="mg-ignore-btn restore" data-toggle-ignore="${this._escapeHtml(id)}">Terugzetten</button>
+                          </div>`;
+                      })
+                      .join("")}
+                  </div>`
+            }
+          </div>
         </div>`;
     }
 
@@ -5014,7 +5150,7 @@ class HomeContextPanel extends HTMLElement {
             <p class="step-sub">Verrijk je slimme huis stap voor stap — alles blijft lokaal opgeslagen.</p>
           </div>
           <p class="mg-summary-line">
-            ${descEntries.length} uitleg · ${totalPlacedDevices} op kaart · ${this._customCards.length} cards · ${this._maskSensitive ? "Masking aan" : "Masking uit"}
+            ${descEntries.length} uitleg · ${allIgnoredIds.length > 0 ? `${allIgnoredIds.length} genegeerd · ` : ""}${totalPlacedDevices} op kaart · ${this._customCards.length} cards · ${this._maskSensitive ? "Masking aan" : "Masking uit"}
           </p>
         </div>
 
@@ -5156,268 +5292,63 @@ class HomeContextPanel extends HTMLElement {
           : ""
       }
 
-      <section class="${this._fpFullscreen ? "hc-fs-enter fp-fs-card" : "fp-shell-clean hc-step-enter"}">
+      <section class="fp-fs-card ${this._fpFullscreen ? "hc-fs-enter" : "hc-step-enter"}">
         ${
-          !this._fpFullscreen
-            ? `<div class="fp-wiz-header">
-                <div class="mg-top-row">
-                  <div>
-                    <h2 class="step-title" style="font-size:20px;">2D Plattegrond</h2>
-                    <p class="step-sub">Stel je verdieping stap voor stap samen op schaal.</p>
+          activeFloor
+            ? (() => {
+                const fsDims = this._getFloorDims(activeFloor);
+                return `<header class="fp-fs-topbar hc-dock-top" role="toolbar" aria-label="2D editor balk">
+                  <div class="fp-fs-tb-group fp-fs-tb-left">
+                    <button type="button" class="fp-fs-btn ${this._fpFsLeftOpen ? "soft-active" : ""}" id="fpFsLeftBtn" aria-pressed="${this._fpFsLeftOpen ? "true" : "false"}" title="Structuur &amp; invoegen zijbalk">Structuur</button>
+                    <select id="fpFsFloorSelect" class="fp-fs-select" aria-label="Actieve verdieping">
+                      ${this._floorplans
+                        .map(
+                          (f) => `<option value="${this._escapeHtml(f.id)}" ${activeFloor.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)}</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <span class="fp-fs-sep fp-desktop-only" aria-hidden="true"></span>
+                    <div class="fp-fs-tb-pair fp-desktop-only">
+                      <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
+                      <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
+                    </div>
                   </div>
-                  ${
-                    activeFloor
-                      ? `<p class="mg-summary-line">
-                          ${fpRoomCount} ${fpRoomCount === 1 ? "kamer" : "kamers"} · ${fpOpeningCount} ${fpOpeningCount === 1 ? "opening" : "openingen"} · ${fpDevCount} ${fpDevCount === 1 ? "apparaat" : "apparaten"} · <span data-fp-save-status data-state="${this._escapeHtml(this._fpSaveState)}">${this._escapeHtml(this._getFpSaveStatusText())}</span>
-                        </p>`
-                      : ""
-                  }
-                </div>
+                  <div class="fp-fs-modes" role="group" aria-label="Bewerkingsmodus">
+                    <button type="button" class="fp-fs-btn ${this._editorMode === "rooms" && !this._fpPanMode ? "active" : ""}" data-fs-mode="rooms" title="Kamers bewerken">Kamers</button>
+                    <button type="button" class="fp-fs-btn ${this._editorMode === "draw" && !this._fpPanMode ? "active" : ""}" data-fs-mode="draw" title="Kamer tekenen">Tekenen</button>
+                    <button type="button" class="fp-fs-btn ${this._editorMode === "openings" && !this._fpPanMode ? "active" : ""}" data-fs-mode="openings" title="Deur of raam plaatsen">Deur/Raam</button>
+                    <button type="button" class="fp-fs-btn ${this._editorMode === "devices" && !this._fpPanMode ? "active" : ""}" data-fs-mode="devices" title="Apparaten plaatsen">Apparaten</button>
+                    <button type="button" class="fp-fs-btn ${this._editorMode === "select" && !this._fpPanMode ? "active" : ""}" data-fs-mode="select" title="Selecteer voor prompt">Select</button>
+                    <button type="button" class="fp-fs-btn ${this._fpPanMode ? "active" : ""}" id="fpFsPanBtn" title="Verschuif beeld">Pan</button>
+                  </div>
+                  <div class="fp-fs-tb-group fp-fs-tb-right">
+                    <span class="fp-fs-meta">${fsDims.width_m}×${fsDims.depth_m}m · ${(activeFloor.rooms || []).length}k</span>
+                    <div class="fp-fs-tb-seg fp-desktop-only">
+                      <button type="button" class="fp-fs-btn ${this._fpQuickPromptCopied ? "soft-active" : ""}" id="fpFsPromptBtn" title="Kopieer de volledige plattegrond als prompt voor je LLM">${this._fpQuickPromptCopied ? "Gekopieerd" : "Prompt"}</button>
+                      <button type="button" class="fp-fs-btn" id="fpFsAiBtn" title="Importeer aangepaste JSON uit je LLM">Import</button>
+                    </div>
+                    <button type="button" class="fp-fs-btn ${this._fpFsDrawerOpen ? "soft-active" : ""}" id="fpFsDrawerBtn" aria-pressed="${this._fpFsDrawerOpen ? "true" : "false"}">Eigenschappen</button>
+                    ${
+                      this._fpFullscreen
+                        ? `<button type="button" class="fp-fs-close" id="fpFsCloseBtn" title="Sluit volledig scherm (Esc)">Sluit <span class="fp-fs-esc">(Esc)</span></button>`
+                        : `<button type="button" class="fp-fs-btn fp-desktop-only" id="toggleFpFullscreenBtn" title="Volledig scherm over Home Assistant" aria-label="Volledig scherm" style="display:inline-flex;align-items:center;gap:5px;border-color:var(--hc-border);">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                            <span>Volledig</span>
+                          </button>`
+                    }
+                  </div>
+                </header>
                 ${
-                  activeFloor
-                    ? `<div class="mg-stepper-wrap">
-                        <nav class="mg-stepper" aria-label="Plattegrond stappenplan">
-                          ${fpSteps
-                            .map((fs) => {
-                              const isAct = fpStep === fs.num;
-                              return `
-                                <button type="button" class="mg-step-btn ${isAct ? "active" : ""} ${fs.done && !isAct ? "done" : ""}" data-fp-step="${fs.num}" ${isAct ? 'aria-current="step"' : ""}>
-                                  <span class="mg-step-num">${fs.done && !isAct ? "✓" : fs.num}</span>
-                                  <span class="mg-step-text">
-                                    <span class="mg-step-label">${fs.label}</span>
-                                    <span class="mg-step-sub">${this._escapeHtml(fs.sub)}</span>
-                                  </span>
-                                </button>`;
-                            })
-                            .join("")}
-                        </nav>
-                        <div class="mg-progress-track" aria-hidden="true">
-                          <div class="mg-progress-fill" style="transform:scaleX(${fpStep / 4});"></div>
-                        </div>
+                  this._fpAddFloorOpen
+                    ? `<div class="fp-inline-bar fp-fs-subbar hc-dock-top">
+                        <input type="text" id="newFloorNameInput" placeholder="Naam verdieping (bijv. Eerste verdieping)..." value="${this._escapeHtml(this._newFloorName)}" style="flex:1;min-width:180px;" />
+                        <button type="button" class="btn-primary" id="addFloorBtn">Toevoegen</button>
+                        <button type="button" class="btn-secondary" id="fpAddFloorCancelBtn">Sluit</button>
                       </div>`
                     : ""
-                }
-              </div>
-
-              <div class="fp-topbar fp-topbar-clean" role="toolbar" aria-label="Plattegrond werkbalk">
-                <div class="fp-topbar-left">
-                  ${
-                    this._floorplans.length > 0
-                      ? `<select id="fpFloorSelect" class="fp-topbar-select" aria-label="Actieve verdieping">
-                          ${this._floorplans
-                            .map((f) => {
-                              const fd = this._getFloorDims(f);
-                              return `<option value="${this._escapeHtml(f.id)}" ${activeFloor?.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)} · ${fd.width_m}×${fd.depth_m}m</option>`;
-                            })
-                            .join("")}
-                        </select>`
-                      : `<span class="meta" style="font-weight:600;">Plattegrond</span>`
-                  }
-                  <button type="button" class="fp-tb-btn fp-tb-icon ${this._fpAddFloorOpen ? "is-open" : ""}" id="fpAddFloorToggleBtn" title="Nieuwe verdieping toevoegen" aria-label="Nieuwe verdieping toevoegen">+</button>
-
-                  ${
-                    activeFloor
-                      ? `<span class="fp-tb-sep" aria-hidden="true"></span>
-                        ${
-                          fpStep === 1
-                            ? `<button type="button" class="btn-primary" id="addRoomBtn" style="padding:6px 12px;font-size:12px;">+ Kamer toevoegen</button>
-                               <button type="button" class="fp-tb-btn fp-desktop-only ${this._editorMode === "draw" && !this._fpPanMode ? "is-open" : ""}" data-editor-mode="${this._editorMode === "draw" ? "rooms" : "draw"}">Tekenen</button>
-                               <div class="fp-seg fp-desktop-only" role="group" aria-label="Prompt export en import">
-                                 <button type="button" class="fp-seg-btn ${this._fpQuickPromptCopied ? "active" : ""}" id="fpQuickExportPromptBtn" title="Kopieer de volledige plattegrond als prompt voor je LLM">${this._fpQuickPromptCopied ? "Gekopieerd" : "Prompt"}</button>
-                                 <button type="button" class="fp-seg-btn" id="fpAiLayoutBtn" title="Plak een JSON-antwoord van een LLM om de plattegrond bij te werken">Import</button>
-                               </div>`
-                            : fpStep === 2
-                              ? `<div class="fp-seg" role="group" aria-label="Type opening">
-                                   <button type="button" class="fp-seg-btn ${this._fpOpeningKind === "door" ? "active" : ""}" data-opening-kind="door">Deur</button>
-                                   <button type="button" class="fp-seg-btn ${this._fpOpeningKind === "window" ? "active" : ""}" data-opening-kind="window">Raam</button>
-                                 </div>
-                                 <span class="meta">Klik op een muur om een ${this._fpOpeningKind === "door" ? "deur" : "raam"} te plaatsen.</span>`
-                              : fpStep === 3
-                                ? `<span class="meta">Kies een apparaat rechts en tik op de kaart om te plaatsen.</span>`
-                                : `<div class="fp-seg" role="group" aria-label="Overzicht modus">
-                                     <button type="button" class="fp-seg-btn ${this._editorMode === "select" ? "active" : ""}" data-editor-mode="select">Selecteren</button>
-                                     <button type="button" class="fp-seg-btn ${this._editorMode === "locked" ? "active" : ""}" data-editor-mode="locked">Vergrendeld</button>
-                                   </div>
-                                   <span class="meta mobile-hide">${this._editorMode === "select" ? "Selecteer apparaten om direct mee te nemen naar Context Studio." : "Alleen bekijken — niets verschuift per ongeluk."}</span>`
-                        }`
-                      : ""
-                  }
-                </div>
-
-                ${
-                  activeFloor
-                    ? `<div class="fp-topbar-right">
-                        <div class="fp-desktop-only" style="display:inline-flex;align-items:center;gap:4px;">
-                          <button type="button" class="fp-tb-btn fp-tb-icon" id="fpUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
-                          <button type="button" class="fp-tb-btn fp-tb-icon" id="fpRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
-                        </div>
-
-                        <div class="fp-menu-anchor">
-                          <button type="button" class="fp-tb-btn ${this._fpViewMenuOpen ? "is-open" : ""}" id="fpViewMenuBtn" aria-expanded="${this._fpViewMenuOpen ? "true" : "false"}">
-                            Weergave ▾
-                          </button>
-                          ${
-                            this._fpViewMenuOpen
-                              ? (() => {
-                                  const dimsM = this._getFloorDims(activeFloor);
-                                  const allLockedM =
-                                    (activeFloor.rooms || []).length > 0 &&
-                                    activeFloor.rooms.every((r) => Boolean(r.locked));
-                                  return `<div class="fp-view-popover" role="menu" aria-label="Weergave en schaal">
-                                    <div class="fp-pop-group">
-                                      <span class="fp-pop-label">Apparaatfilters</span>
-                                      <div class="fp-pop-chips">
-                                        <button type="button" class="fp-pop-chip ${this._fpDomainFilter === "all" ? "active" : ""}" data-fp-filter="all">Alle</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpDomainFilter === "light" ? "active" : ""}" data-fp-filter="light">Lampen</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpDomainFilter === "sensor" ? "active" : ""}" data-fp-filter="sensor">Sensoren</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpDomainFilter === "switch" ? "active" : ""}" data-fp-filter="switch">Schak.</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpDomainFilter === "climate" ? "active" : ""}" data-fp-filter="climate">Klimaat</button>
-                                      </div>
-                                    </div>
-                                    <div class="fp-pop-group">
-                                      <span class="fp-pop-label">Labels</span>
-                                      <div class="fp-pop-chips">
-                                        <button type="button" class="fp-pop-chip ${this._fpLabelMode === "pins" ? "active" : ""}" data-fp-label="pins">Pinnen</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpLabelMode === "names" ? "active" : ""}" data-fp-label="names">Namen</button>
-                                        <button type="button" class="fp-pop-chip ${this._fpLabelMode === "full" ? "active" : ""}" data-fp-label="full">Met maten</button>
-                                      </div>
-                                    </div>
-                                    <div class="fp-pop-sep"></div>
-                                    <button type="button" class="fp-pop-row ${this._fpAmbientLighting ? "active" : ""}" id="fpAmbientToggleBtn">
-                                      <span>Sfeerlicht</span><span>${this._fpAmbientLighting ? "Aan" : "Uit"}</span>
-                                    </button>
-                                    <button type="button" class="fp-pop-row ${this._fpPanMode ? "active" : ""}" id="fpPanModeBtn">
-                                      <span>Beeld verschuiven (Pan)</span><span>${this._fpPanMode ? "Aan" : "Uit"}</span>
-                                    </button>
-                                    <button type="button" class="fp-pop-row fp-desktop-only ${this._fpShowOverlayPanel || activeFloor.bg_image ? "active" : ""}" id="fpOverlayToggleBtn">
-                                      <span>Overtrekfoto</span><span>${this._fpShowOverlayPanel ? "Open" : activeFloor.bg_image ? "Actief" : "Uit"}</span>
-                                    </button>
-                                    <button type="button" class="fp-pop-row fp-desktop-only ${this._fpShowFurniturePanel || (activeFloor.furniture && activeFloor.furniture.length > 0) ? "active" : ""}" id="fpFurnitureToggleBtn">
-                                      <span>Inrichting</span><span>${this._fpShowFurniturePanel ? "Open" : (activeFloor.furniture?.length || 0) > 0 ? `${activeFloor.furniture.length}` : "Uit"}</span>
-                                    </button>
-                                    <div class="fp-pop-sep fp-desktop-only"></div>
-                                    <div class="fp-pop-group fp-desktop-only">
-                                      <div style="display:flex;align-items:center;justify-content:space-between;">
-                                        <span class="fp-pop-label">Schaal (${dimsM.unit})</span>
-                                        <div class="fp-pop-chips">
-                                          <button type="button" class="fp-pop-chip ${dimsM.unit === "m" ? "active" : ""}" data-unit="m">m</button>
-                                          <button type="button" class="fp-pop-chip ${dimsM.unit === "cm" ? "active" : ""}" data-unit="cm">cm</button>
-                                        </div>
-                                      </div>
-                                      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-                                        <label class="fp-pop-field">Breedte<input type="number" id="floorWidthInput" step="${dimsM.unit === "cm" ? 25 : 0.5}" min="${dimsM.unit === "cm" ? 200 : 2}" max="${dimsM.unit === "cm" ? 5000 : 50}" value="${dimsM.unit === "cm" ? Math.round(dimsM.width_m * 100) : dimsM.width_m}" /></label>
-                                        <label class="fp-pop-field">Diepte<input type="number" id="floorDepthInput" step="${dimsM.unit === "cm" ? 25 : 0.5}" min="${dimsM.unit === "cm" ? 200 : 2}" max="${dimsM.unit === "cm" ? 5000 : 50}" value="${dimsM.unit === "cm" ? Math.round(dimsM.depth_m * 100) : dimsM.depth_m}" /></label>
-                                      </div>
-                                      <div style="display:flex;align-items:center;gap:6px;">
-                                        <button type="button" class="fp-pop-chip ${dimsM.snap_enabled ? "active" : ""}" id="toggleSnapBtn" style="flex:1;">Snap ${dimsM.snap_enabled ? "Aan" : "Uit"}</button>
-                                        ${
-                                          dimsM.snap_enabled
-                                            ? `<select id="snapStepSelect" class="fp-pop-select">
-                                                <option value="10" ${dimsM.snap_step_cm === 10 ? "selected" : ""}>10 cm</option>
-                                                <option value="25" ${dimsM.snap_step_cm === 25 ? "selected" : ""}>25 cm</option>
-                                                <option value="50" ${dimsM.snap_step_cm === 50 ? "selected" : ""}>50 cm</option>
-                                              </select>`
-                                            : ""
-                                        }
-                                      </div>
-                                      <label class="fp-pop-field">Voorzijde / Raamkant
-                                        <select id="frontEdgeSelect" class="fp-pop-select" style="width:100%;">
-                                          ${Object.entries(FRONT_EDGE_LABELS)
-                                            .map(
-                                              ([k, lbl]) =>
-                                                `<option value="${k}" ${activeFloor.front_edge === k ? "selected" : ""}>${this._escapeHtml(lbl)}</option>`
-                                            )
-                                            .join("")}
-                                        </select>
-                                      </label>
-                                    </div>
-                                    <div class="fp-pop-sep fp-desktop-only"></div>
-                                    <div class="fp-desktop-only" style="display:flex;flex-direction:column;gap:2px;">
-                                      ${
-                                        (activeFloor.rooms || []).length > 0
-                                          ? `<button type="button" class="fp-pop-row" id="toggleAllLockBtn">
-                                              <span>${allLockedM ? "Alle kamers ontgrendelen" : "Alle kamers vergrendelen"}</span>
-                                            </button>`
-                                          : ""
-                                      }
-                                      <button type="button" class="fp-pop-row" id="saveFloorplansBtn" ${this._savingFloorplans ? "disabled" : ""}>
-                                        <span>${this._savingFloorplans ? "Opslaan..." : "Nu opslaan"}</span>
-                                      </button>
-                                      <button type="button" class="fp-pop-row danger" id="deleteFloorBtn">
-                                        <span>Verwijder verdieping</span>
-                                      </button>
-                                    </div>
-                                  </div>`;
-                                })()
-                              : ""
-                          }
-                        </div>
-
-                        <button type="button" class="fp-tb-btn fp-tb-icon fp-desktop-only" id="toggleFpFullscreenBtn" title="Volledig scherm" aria-label="Volledig scherm">
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-                        </button>
-                      </div>`
-                    : ""
-                }
-              </div>
-
-              ${
-                this._fpAddFloorOpen
-                  ? `<div class="fp-inline-bar hc-step-enter">
-                      <input type="text" id="newFloorNameInput" placeholder="Naam verdieping (bijv. Eerste verdieping)..." value="${this._escapeHtml(this._newFloorName)}" style="flex:1;min-width:180px;" />
-                      <button type="button" class="btn-primary" id="addFloorBtn">Toevoegen</button>
-                      <button type="button" class="btn-secondary" id="fpAddFloorCancelBtn">Sluit</button>
-                    </div>`
-                  : ""
-              }`
-            : activeFloor
-              ? (() => {
-                  const fsDims = this._getFloorDims(activeFloor);
-                  return `<header class="fp-fs-topbar hc-dock-top" role="toolbar" aria-label="2D editor balk">
-                    <div class="fp-fs-tb-group fp-fs-tb-left">
-                      <button type="button" class="fp-fs-btn ${this._fpFsLeftOpen ? "soft-active" : ""}" id="fpFsLeftBtn" aria-pressed="${this._fpFsLeftOpen ? "true" : "false"}" title="Structuur &amp; invoegen zijbalk">Structuur</button>
-                      <select id="fpFsFloorSelect" class="fp-fs-select" aria-label="Actieve verdieping">
-                        ${this._floorplans
-                          .map(
-                            (f) => `<option value="${this._escapeHtml(f.id)}" ${activeFloor.id === f.id ? "selected" : ""}>${this._escapeHtml(f.name)}</option>`
-                          )
-                          .join("")}
-                      </select>
-                      <span class="fp-fs-sep fp-desktop-only" aria-hidden="true"></span>
-                      <div class="fp-fs-tb-pair fp-desktop-only">
-                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsUndoBtn" title="Ongedaan maken (Ctrl+Z)" aria-label="Ongedaan maken" ${!this._fpHistoryPast?.length ? "disabled" : ""}>↶</button>
-                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsRedoBtn" title="Opnieuw uitvoeren (Ctrl+Y)" aria-label="Opnieuw uitvoeren" ${!this._fpHistoryFuture?.length ? "disabled" : ""}>↷</button>
-                      </div>
-                    </div>
-                    <div class="fp-fs-modes" role="group" aria-label="Bewerkingsmodus">
-                      <button type="button" class="fp-fs-btn ${this._editorMode === "rooms" && !this._fpPanMode ? "active" : ""}" data-fs-mode="rooms" title="Kamers bewerken">Kamers</button>
-                      <button type="button" class="fp-fs-btn ${this._editorMode === "draw" && !this._fpPanMode ? "active" : ""}" data-fs-mode="draw" title="Kamer tekenen">Tekenen</button>
-                      <button type="button" class="fp-fs-btn ${this._editorMode === "openings" && !this._fpPanMode ? "active" : ""}" data-fs-mode="openings" title="Deur of raam plaatsen">Deur/Raam</button>
-                      <button type="button" class="fp-fs-btn ${this._editorMode === "devices" && !this._fpPanMode ? "active" : ""}" data-fs-mode="devices" title="Apparaten plaatsen">Apparaten</button>
-                      <button type="button" class="fp-fs-btn ${this._editorMode === "select" && !this._fpPanMode ? "active" : ""}" data-fs-mode="select" title="Selecteer voor prompt">Select</button>
-                      <button type="button" class="fp-fs-btn ${this._fpPanMode ? "active" : ""}" id="fpFsPanBtn" title="Verschuif beeld">Pan</button>
-                    </div>
-                    <div class="fp-fs-tb-group fp-fs-tb-right">
-                      <span class="fp-fs-meta">${fsDims.width_m}×${fsDims.depth_m}m · ${(activeFloor.rooms || []).length}k</span>
-                      <div class="fp-fs-tb-seg fp-desktop-only">
-                        <button type="button" class="fp-fs-btn ${this._fpQuickPromptCopied ? "soft-active" : ""}" id="fpFsPromptBtn" title="Kopieer de volledige plattegrond als prompt voor je LLM">${this._fpQuickPromptCopied ? "Gekopieerd" : "Prompt"}</button>
-                        <button type="button" class="fp-fs-btn" id="fpFsAiBtn" title="Importeer aangepaste JSON uit je LLM">Import</button>
-                      </div>
-                      <button type="button" class="fp-fs-btn ${this._fpFsDrawerOpen ? "soft-active" : ""}" id="fpFsDrawerBtn" aria-pressed="${this._fpFsDrawerOpen ? "true" : "false"}">Eigenschappen</button>
-                      <button type="button" class="fp-fs-close" id="fpFsCloseBtn" title="Sluit volledig scherm (Esc)">Sluit <span class="fp-fs-esc">(Esc)</span></button>
-                    </div>
-                  </header>
-                  ${
-                    this._fpAddFloorOpen
-                      ? `<div class="fp-inline-bar fp-fs-subbar hc-dock-top">
-                          <input type="text" id="newFloorNameInput" placeholder="Naam verdieping (bijv. Eerste verdieping)..." value="${this._escapeHtml(this._newFloorName)}" style="flex:1;min-width:180px;" />
-                          <button type="button" class="btn-primary" id="addFloorBtn">Toevoegen</button>
-                          <button type="button" class="btn-secondary" id="fpAddFloorCancelBtn">Sluit</button>
-                        </div>`
-                      : ""
-                  }`;
-                })()
-              : ""
+                }`;
+              })()
+            : ""
         }
 
         ${
@@ -5556,9 +5487,9 @@ class HomeContextPanel extends HTMLElement {
               : ""
           }
 
-          <div class="fp-layout ${this._fpFullscreen ? `${this._fpFsLeftOpen ? "has-fs-left" : ""} ${this._fpFsDrawerOpen ? "has-fs-right" : ""}` : ""}">
+          <div class="fp-layout ${this._fpFsLeftOpen ? "has-fs-left" : ""} ${this._fpFsDrawerOpen ? "has-fs-right" : ""}">
             ${
-              this._fpFullscreen && this._fpFsLeftOpen
+              this._fpFsLeftOpen
                 ? `<aside class="fp-fs-left" aria-label="Structuur en invoegen">
                     <div class="fp-side-tabs" role="tablist" aria-label="Linker zijbalk">
                       <button type="button" class="fp-side-tab ${this._fpFsLeftTab === "structure" ? "active" : ""}" data-fp-fs-left-tab="structure" role="tab" aria-selected="${this._fpFsLeftTab === "structure"}">Structuur</button>
@@ -5865,49 +5796,24 @@ class HomeContextPanel extends HTMLElement {
                   }
                 </div>
               </div>
-              ${
-                !this._fpFullscreen
-                  ? `<div class="fp-canvas-footer">
-                      <span class="meta">
-                        ${
-                          this._editorMode === "rooms"
-                            ? `Sleep kamers of hoekpunten · Snap ${dims.snap_enabled ? `${dims.snap_step_cm} cm` : "uit"}`
-                            : this._editorMode === "draw"
-                              ? "Sleep een rechthoek op het raster om een kamer te tekenen."
-                              : this._editorMode === "openings"
-                                ? "Klik op een muur om een deur of raam te plaatsen."
-                                : this._editorMode === "devices"
-                                  ? "Sleep apparaten vrij — kamers staan stil."
-                                  : this._editorMode === "select"
-                                    ? "Klik apparaten of een kamer om ze naar Context Studio te sturen."
-                                    : "Vergrendeld tegen per ongeluk verschuiven."
-                        }
-                      </span>
-                      <div class="fp-zoom-inline">
-                        <button type="button" class="fp-tb-btn fp-tb-icon" id="fpZoomOutBtn" aria-label="Zoom uit">−</button>
-                        <button type="button" class="fp-tb-btn" id="fpZoomResetBtn" style="font-family:monospace;padding:3px 7px;">${this._fpZoomPct}%</button>
-                        <button type="button" class="fp-tb-btn fp-tb-icon" id="fpZoomInBtn" aria-label="Zoom in">+</button>
-                      </div>
-                    </div>`
-                  : `<footer class="fp-fs-bottombar" role="contentinfo">
-                      <span class="fp-fs-hint">Sleep kamers of hoekpunten · Ctrl+Z ongedaan maken · Esc sluiten</span>
-                      <div class="fp-fs-zoom-controls">
-                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomOutBtn" aria-label="Zoom uit">−</button>
-                        <span class="fp-fs-zoom-val">${this._fpZoomPct}%</span>
-                        <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomInBtn" aria-label="Zoom in">+</button>
-                        <span class="fp-fs-sep" aria-hidden="true"></span>
-                        <button type="button" class="fp-fs-btn ${this._fpZoomPct === 100 ? "soft-active" : ""}" id="fpFsFitBtn">Passend</button>
-                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="75">75%</button>
-                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="100">100%</button>
-                        <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="125">125%</button>
-                      </div>
-                    </footer>`
-              }
+              <footer class="fp-fs-bottombar" role="contentinfo">
+                <span class="fp-fs-hint">Sleep kamers of hoekpunten · Ctrl+Z ongedaan maken · <span data-fp-save-status data-state="${this._escapeHtml(this._fpSaveState)}">${this._escapeHtml(this._getFpSaveStatusText())}</span></span>
+                <div class="fp-fs-zoom-controls">
+                  <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomOutBtn" aria-label="Zoom uit">−</button>
+                  <span class="fp-fs-zoom-val">${this._fpZoomPct}%</span>
+                  <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsZoomInBtn" aria-label="Zoom in">+</button>
+                  <span class="fp-fs-sep" aria-hidden="true"></span>
+                  <button type="button" class="fp-fs-btn ${this._fpZoomPct === 100 ? "soft-active" : ""}" id="fpFsFitBtn">Passend</button>
+                  <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="75">75%</button>
+                  <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="100">100%</button>
+                  <button type="button" class="fp-fs-btn fp-fs-zoom-preset" data-fp-fs-zoom="125">125%</button>
+                </div>
+              </footer>
             </div>
 
-            <aside class="fp-sidebar ${this._fpFullscreen && this._fpFsDrawerOpen ? "is-open hc-drawer-right" : ""}">
+            <aside class="fp-sidebar ${this._fpFsDrawerOpen ? "is-open hc-drawer-right" : ""}">
               ${
-                this._fpFullscreen && this._fpFsDrawerOpen
+                this._fpFsDrawerOpen
                   ? `<div class="fp-fs-drawer-head">
                       <strong>Eigenschappen</strong>
                       <button type="button" class="fp-fs-btn fp-fs-icon" id="fpFsDrawerCloseBtn" aria-label="Sluit eigenschappen">✕</button>
@@ -6147,26 +6053,6 @@ class HomeContextPanel extends HTMLElement {
           }`;
               })()
         }
-        ${
-          !this._fpFullscreen && activeFloor
-            ? `<div class="mg-footer" style="margin-top:6px;">
-                <button type="button" class="link-quiet" data-fp-step="${Math.max(1, fpStep - 1)}" ${fpStep === 1 ? "disabled" : ""}>← Terug</button>
-                <div style="margin-left:auto;">
-                  ${
-                    fpStep < 4
-                      ? `<button type="button" class="btn-primary" data-fp-step="${fpStep + 1}">${
-                          fpStep === 1
-                            ? "Verder naar openingen →"
-                            : fpStep === 2
-                              ? "Verder naar apparaten →"
-                              : "Bekijk overzicht →"
-                        }</button>`
-                      : `<button type="button" class="btn-primary" id="fpFooterToStudioBtn">Naar Context Studio →</button>`
-                  }
-                </div>
-              </div>`
-            : ""
-        }
       </section>
       ${this._renderAiModalHtml(activeFloor)}
       ${this._renderRoomPresetModalHtml(activeFloor)}
@@ -6373,9 +6259,9 @@ class HomeContextPanel extends HTMLElement {
             min-height: 0;
             width: 100%;
             max-width: none;
-            padding: 12px 16px 14px;
+            padding: 0;
             overflow: hidden;
-            gap: 10px;
+            gap: 0;
           }
         }
         .toolbar {
@@ -6510,16 +6396,22 @@ class HomeContextPanel extends HTMLElement {
           .nav-tabs { width: 100%; justify-content: flex-start; }
         }
         .flow {
-          max-width: 1100px;
+          max-width: none;
           width: 100%;
-          margin: 0 auto;
-          padding: 20px 18px 44px;
+          margin: 0;
+          padding: 20px clamp(16px, 2.5vw, 32px) 44px;
           display: flex;
           flex-direction: column;
           gap: 20px;
         }
         .flow.flow-wide {
-          max-width: 1680px;
+          max-width: none;
+        }
+        .flow.fp-studio-inline {
+          padding: 0;
+          gap: 0;
+          min-height: calc(100dvh - 58px);
+          flex: 1;
         }
         .flow.fp-fullscreen {
           position: fixed;
@@ -7906,7 +7798,8 @@ class HomeContextPanel extends HTMLElement {
           animation: hcWizEnterBack 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
         }
         .mg-shell {
-          max-width: 900px;
+          width: 100%;
+          max-width: 1360px;
           margin: 0 auto;
           display: flex;
           flex-direction: column;
@@ -8135,6 +8028,39 @@ class HomeContextPanel extends HTMLElement {
         .mg-row-desc.missing { font-style: italic; opacity: 0.72; }
         .mg-row-status { font-size: 11.5px; font-weight: 600; color: var(--secondary-text-color, #64748b); white-space: nowrap; flex-shrink: 0; }
         .mg-row-status.done { color: #059669; }
+        .mg-head-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .mg-row-actions { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; }
+        .mg-filter-toggle {
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          border-radius: 8px;
+          padding: 4px 10px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .mg-filter-toggle:hover { border-color: var(--hc-accent, #0284c7); color: var(--primary-text-color, #0f172a); }
+        .mg-filter-toggle.active {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 12%, transparent);
+          color: var(--hc-accent, #0284c7);
+        }
+        .mg-ignore-btn {
+          border: 1px solid var(--hc-border);
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          border-radius: 7px;
+          padding: 3px 8px;
+          font-size: 11.5px;
+          font-weight: 500;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .mg-ignore-btn:hover { border-color: var(--primary-text-color, #0f172a); color: var(--primary-text-color, #0f172a); }
+        .mg-ignore-btn.restore { border-color: var(--hc-accent-border, rgba(2,132,199,0.4)); color: var(--hc-accent, #0284c7); }
+        .mg-ignore-btn.restore:hover { background: var(--hc-accent-soft, rgba(2,132,199,0.1)); }
         .mg-textarea {
           width: 100%;
           box-sizing: border-box;
@@ -8282,7 +8208,8 @@ class HomeContextPanel extends HTMLElement {
         }
         /* Calm Start / Intro screen */
         .gw-shell {
-          max-width: 900px;
+          width: 100%;
+          max-width: 1360px;
           margin: 0 auto;
           display: flex;
           flex-direction: column;
@@ -9168,16 +9095,21 @@ class HomeContextPanel extends HTMLElement {
           background: var(--hc-surface);
           padding: 12px;
         }
+        .flow.fp-studio-inline .fp-layout,
         .flow.fp-fullscreen .fp-layout {
           display: flex;
           flex-direction: row;
           flex: 1;
           min-height: 0;
-          height: calc(100dvh - 48px);
+          height: calc(100dvh - 106px);
           position: relative;
           gap: 0;
           overflow: hidden;
         }
+        .flow.fp-fullscreen .fp-layout {
+          height: calc(100dvh - 48px);
+        }
+        .flow.fp-studio-inline .fp-canvas-col,
         .flow.fp-fullscreen .fp-canvas-col {
           display: flex;
           flex-direction: column;
@@ -9186,6 +9118,7 @@ class HomeContextPanel extends HTMLElement {
           min-height: 0;
           background: color-mix(in srgb, var(--primary-background-color, #eef1f5) 92%, #000000 4%);
         }
+        .flow.fp-studio-inline .fp-scroll-viewport,
         .flow.fp-fullscreen .fp-scroll-viewport {
           flex: 1;
           min-height: 0;
@@ -9198,15 +9131,18 @@ class HomeContextPanel extends HTMLElement {
           flex-direction: column;
           overflow: auto;
         }
+        .flow.fp-studio-inline .fp-zoom-stage,
         .flow.fp-fullscreen .fp-zoom-stage {
           max-width: none;
           min-width: 0;
           margin: auto;
           flex-shrink: 0;
         }
+        .flow.fp-studio-inline .fp-sidebar,
         .flow.fp-fullscreen .fp-sidebar {
           display: none;
         }
+        .flow.fp-studio-inline .fp-sidebar.is-open,
         .flow.fp-fullscreen .fp-sidebar.is-open {
           display: flex;
           flex-direction: column;
@@ -9223,6 +9159,7 @@ class HomeContextPanel extends HTMLElement {
           z-index: 928;
         }
         @media (max-width: 1023px) {
+          .flow.fp-studio-inline .fp-fs-left,
           .flow.fp-fullscreen .fp-fs-left {
             position: fixed;
             top: 48px;
@@ -9230,6 +9167,7 @@ class HomeContextPanel extends HTMLElement {
             left: 0;
             box-shadow: 0 18px 46px rgba(0, 0, 0, 0.24);
           }
+          .flow.fp-studio-inline .fp-sidebar.is-open,
           .flow.fp-fullscreen .fp-sidebar.is-open {
             position: fixed;
             top: 48px;
@@ -9677,7 +9615,7 @@ class HomeContextPanel extends HTMLElement {
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/></svg>
               </span>
               <span class="brand-title">HomeContext</span>
-              <span class="brand-beta-badge">1.0.0</span>
+              <span class="brand-beta-badge">1.1.0</span>
             </div>
           </div>
 
@@ -9708,7 +9646,7 @@ class HomeContextPanel extends HTMLElement {
           </div>
         </div>
 
-        <div class="flow ${this._activeTab === "floorplan" ? "flow-wide" : ""} ${this._activeTab === "floorplan" && this._fpFullscreen ? "fp-fullscreen" : ""}">
+        <div class="flow ${this._activeTab === "floorplan" ? "flow-wide fp-studio-inline" : ""} ${this._activeTab === "floorplan" && this._fpFullscreen ? "fp-fullscreen" : ""}">
           ${
             this._activeTab === "start"
               ? this._renderStartView()
@@ -10472,6 +10410,18 @@ class HomeContextPanel extends HTMLElement {
         this._render();
       });
 
+      this.shadowRoot.getElementById("fbShowIgnoredToggle")?.addEventListener("click", () => {
+        this._manageShowIgnored = !this._manageShowIgnored;
+        this._render();
+      });
+
+      this.shadowRoot.querySelectorAll("[data-toggle-ignore]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-toggle-ignore");
+          if (id) this._toggleIgnoreEntity(id);
+        });
+      });
+
       this.shadowRoot.getElementById("mgNextGenerateBtn")?.addEventListener("click", () => {
         const catDom =
           this._feedbackCategory === "automations"
@@ -10479,7 +10429,9 @@ class HomeContextPanel extends HTMLElement {
             : this._feedbackCategory === "scripts"
               ? "script"
               : "scene";
-        const all = this._entities.filter((e) => e.domain === catDom);
+        const all = this._entities.filter(
+          (e) => e.domain === catDom && !this._isIgnoredEntity(e.entity_id)
+        );
         const filtered = this._feedbackOnlyMissing
           ? all.filter((e) => !this._descriptions[e.entity_id])
           : all;
@@ -10633,8 +10585,6 @@ class HomeContextPanel extends HTMLElement {
   }
 
   _exitFpFullscreen() {
-    this._fpFsDrawerOpen = false;
-    this._fpFsLeftOpen = false;
     this._fpFullscreen = false;
     try {
       if (document.fullscreenElement && typeof document.exitFullscreen === "function") {

@@ -2,6 +2,21 @@
 
 Alle releases van **HomeContext** (`PhysicalMagic/ha-homecontext`).
 
+## [1.1.0] — 2026-12-23
+
+Grote kwaliteits- en workflow-update voor **HomeContext** met negeerlijst voor ongebruikte items, volledige schermbreedte in de hele app en de grafische 2D-studio altijd direct geopend.
+
+### Nieuw in v1.1.0
+- **Negeerlijst (`Genegeerd`) voor samenvattingen**: zet ongebruikte automations, scripts of scenes (zoals oude Tuya-items) met één klik op **Negeer** in **Beheer**. Genegeerde items tellen niet langer mee als *ontbrekend* in **Beheer**, **Start** en batchprompts, en zijn in het filter **Genegeerd (N)** of onder **Opgeslagen** met één klik terug te zetten via **Terugzetten**.
+- **Full-width one-page studio**: de hele HomeContext-plugin benut nu de volledige breedte van je Home Assistant-dashboard voor een rustige, ruimtelijke wizard-ervaring.
+- **3-koloms 2D-editor altijd direct open**: de **2D Plattegrond** toont nu direct — ook buiten volledig scherm — de linker zijbalk (**Structuur** & **Invoegen**), het schaalcanvas met **Passend**- en zoombalk onderin, en de rechter zijbalk (**Selectie** & **Apparaten**). Met de knop **Volledig** schakel je indien gewenst nog verder naar volledig scherm.
+- **Stabiele Start-wizard**: kritieke vastloper bij het laden van Home Assistant-entiteiten in de **Start**-wizard opgelost (en prompt-opbouw verplaatst naar pas wanneer stap 3/4 wordt geopend).
+- **Geverifieerde release-ZIP**: de download wordt per release automatisch opgebouwd en gecontroleerd zodat je direct kunt uploaden naar GitHub.
+
+### Installatie / Update (HACS of handmatig)
+1. Upload de inhoud van de release naar de `main`-branch van `https://github.com/PhysicalMagic/ha-homecontext`.
+2. Herstart Home Assistant en ververs de browser hard (`Ctrl+Shift+R`).
+
 ## [1.0.0] — 2026-12-23
 
 Eerste volwaardige release van **HomeContext** — lokaal, zonder API-sleutels en ontworpen voor zowel desktop als mobiel.
