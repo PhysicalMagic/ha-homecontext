@@ -197,6 +197,37 @@ class HomeContextPanel extends HTMLElement {
     this._relatedOpen = false;
     this._lastTabRect = null;
 
+    // Guided AI Wizard state ("Start" tab)
+    this._gwStep = 1; // 1..4 (context/floorplan) or 1..5 (two-round tasks)
+    this._gwDir = "fwd"; // "fwd" | "back"
+    this._gwGoal = "descriptions"; // "descriptions" | "floorplan" | "scene" | "debug" | "dashboard" | "custom"
+    this._gwContextCat = "all_missing"; // "all_missing" | "devices" | "sensors" | "automations" | "scripts" | "scenes"
+    this._gwUserNotes = {}; // { [entity_id]: { area?: string, role?: string } }
+    this._gwShowQuestionnaire = true;
+    this._gwWish = "";
+    this._gwDetailWish = "";
+    this._gwSelectionPasteText = "";
+    this._gwShowSelectionManual = false;
+    this._gwSelectionError = "";
+    this._gwAiSummary = "";
+    this._gwAiMissing = [];
+    this._gwAiUnknown = [];
+    this._gwConfirmedIds = [];
+    this._gwSelectionSnapshot = null;
+    this._gwExtraSearch = "";
+    this._gwShowPrompt = false;
+    this._gwCopying = false;
+    this._gwCopyStatus = null; // { ok, message, targetLabel?, targetUrl? }
+    this._gwPasteText = "";
+    this._gwShowManual = false;
+    this._gwPasteError = "";
+    this._gwVerifiedMsg = "";
+    this._gwCodeCopied = false;
+    this._gwDescSnapshot = null;
+    this._gwFloorSnapshot = null;
+    this._gwPreparedPrompt = "";
+    this._gwPreparing = false;
+
     // Studio state
     this._activeSources = new Set(["entities"]);
     this._domainFilter = "all";
@@ -704,14 +735,14 @@ class HomeContextPanel extends HTMLElement {
         lightCount > 0
           ? ` Gebruik precies de ${lightCount} geselecteerde lampen.`
           : " Gebruik de hieronder geselecteerde lampen.";
-      return `Maak of pas de Home Assistant scene${namePart} aan voor de sfeer "${mood.label}" (${mood.hint}).${targetPart}${extraPart} Geef complete YAML terug met veilige helderheid en kleurtemperatuur.`;
+      return `Maak of pas de Home Assistant scene${namePart} aan voor de sfeer "${mood.label}" (${mood.hint}).${targetPart}${extraPart} Zet de volledige YAML met veilige helderheid en kleurtemperatuur in één apart \`\`\`yaml codeblok zodat die in één klik te kopiëren is.`;
     }
     if (presetId === "debug_issue") {
       const problemPart = t.debugProblem.trim() ? ` Probleem: ${t.debugProblem.trim()}.` : "";
       const tracePart = t.includeTrace
         ? " Let extra op de meegestuurde laatste trace, trigger en eventuele foutmelding."
         : "";
-      return `Analyseer waarom de geselecteerde automation of script niet naar verwachting werkt op basis van de YAML en huidige states.${problemPart}${tracePart} Leg kort uit wat er misgaat en geef de verbeterde YAML terug.`;
+      return `Analyseer waarom de geselecteerde automation of script niet naar verwachting werkt op basis van de YAML en huidige states.${problemPart}${tracePart} Leg kort uit wat er misgaat en zet de verbeterde YAML in één apart \`\`\`yaml codeblok zodat die in één klik te kopiëren is.`;
     }
     if (presetId === "dashboard_card_edit") {
       const activeSlice = this._getActiveDashboardSlice();
@@ -721,7 +752,7 @@ class HomeContextPanel extends HTMLElement {
       const changePart = t.dashboardChange.trim()
         ? ` Gewenste aanpassing: ${t.dashboardChange.trim()}.`
         : " Verbeter de indeling en leesbaarheid met mijn custom cards.";
-      return `Pas ${scopePart} aan in Lovelace YAML.${changePart} Behoud werkende entiteiten en geef alleen de aangepaste YAML voor dit onderdeel terug.`;
+      return `Pas ${scopePart} aan in Lovelace YAML.${changePart} Behoud werkende entiteiten en zet de aangepaste YAML voor dit onderdeel in één apart \`\`\`yaml codeblok zodat die in één klik te kopiëren is.`;
     }
     return "";
   }
@@ -2229,7 +2260,7 @@ class HomeContextPanel extends HTMLElement {
       }
       lines.push(
         "",
-        "BELANGRIJK: Antwoord UITSLUITEND met één geldig JSON-blok (zonder extra uitleg ervoor of erna) in exact hetzelfde formaat als hierboven.",
+        "BELANGRIJK: Antwoord UITSLUITEND met één geldig JSON-object in één markdown ```json codeblok (zonder extra uitleg ervoor of erna) in exact hetzelfde formaat als hierboven, zodat het in één klik te kopiëren is.",
         "",
         "Gewenste aanpassingen:",
         cleanWish
@@ -3205,190 +3236,952 @@ class HomeContextPanel extends HTMLElement {
       .replace(/"/g, "&quot;");
   }
 
+  async _copyTextGuaranteed(text) {
+    if (!text) return false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  _openExternalAiUrl(url) {
+    if (!url) return;
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  async _readClipboardSafe() {
+    if (!navigator.clipboard?.readText) {
+      return {
+        ok: false,
+        text: "",
+        error: "Je browser staat automatisch lezen van het klembord niet toe. Plak het antwoord handmatig hieronder.",
+      };
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        return {
+          ok: false,
+          text: "",
+          error: "Je klembord is nog leeg. Kopieer eerst het codeblok uit Gemini, ChatGPT of Claude.",
+        };
+      }
+      return { ok: true, text };
+    } catch {
+      return {
+        ok: false,
+        text: "",
+        error: "Geen toestemming om het klembord te lezen. Plak het antwoord handmatig hieronder.",
+      };
+    }
+  }
+
+  _extractCodeBlock(raw) {
+    const trimmed = String(raw || "").trim();
+    const match = trimmed.match(/```([a-zA-Z0-9_-]*)\s*\n?([\s\S]*?)```/);
+    if (match) {
+      return {
+        content: match[2].trim(),
+        language: match[1] ? match[1].toLowerCase() : null,
+        wasFenced: true,
+      };
+    }
+    return { content: trimmed, language: null, wasFenced: false };
+  }
+
+  _ensureCodeBlockNote(prompt, format) {
+    const trimmed = String(prompt || "").trim();
+    if (!trimmed) return "";
+    if (format === "json" && /```json/i.test(trimmed)) return trimmed;
+    if (format === "yaml" && /```yaml/i.test(trimmed)) return trimmed;
+    const note =
+      format === "json"
+        ? "\n\nAntwoordformaat: zet de volledige uitkomst in één apart ```json codeblok zonder extra tekst ervoor of erna, zodat ik het in één klik kan kopiëren."
+        : "\n\nAntwoordformaat: zet de volledige YAML in één apart ```yaml codeblok, zodat ik het in één klik kan kopiëren.";
+    return `${trimmed}${note}`;
+  }
+
+  _isContextBuildable(entity) {
+    if (!entity || this._isNoiseEntity(entity)) return false;
+    const allowed = new Set([
+      "light", "switch", "climate", "cover", "fan", "media_player", "lock", "vacuum",
+      "sensor", "binary_sensor",
+      "automation", "script", "scene",
+    ]);
+    return allowed.has(entity.domain);
+  }
+
+  _computeContextCoverage() {
+    const devDomains = new Set(["light", "switch", "climate", "cover", "fan", "media_player", "lock", "vacuum", "sensor", "binary_sensor"]);
+    const logicDomains = new Set(["automation", "script", "scene"]);
+    const buildable = (this._entities || []).filter((e) => this._isContextBuildable(e));
+    const done = buildable.filter((e) => Boolean((this._descriptions[e.entity_id] || "").trim())).length;
+    const devices = buildable.filter((e) => devDomains.has(e.domain));
+    const devicesDone = devices.filter((e) => Boolean((this._descriptions[e.entity_id] || "").trim())).length;
+    const logic = buildable.filter((e) => logicDomains.has(e.domain));
+    const logicDone = logic.filter((e) => Boolean((this._descriptions[e.entity_id] || "").trim())).length;
+    const roomsCount = (this._floorplans || []).reduce((sum, f) => sum + (f.rooms || []).length, 0);
+    const total = buildable.length;
+    return {
+      total,
+      done,
+      missing: Math.max(0, total - done),
+      percent: total === 0 ? 100 : Math.round((done / total) * 100),
+      devicesTotal: devices.length,
+      devicesDone,
+      logicTotal: logic.length,
+      logicDone,
+      roomsCount,
+    };
+  }
+
+  _getGwContextCandidates() {
+    const devDomains = new Set(["light", "switch", "climate", "cover", "fan", "media_player", "lock", "vacuum"]);
+    const sensorDomains = new Set(["sensor", "binary_sensor"]);
+    let pool = (this._entities || []).filter((e) => this._isContextBuildable(e));
+    const cat = this._gwContextCat || "all_missing";
+    if (cat === "devices") pool = pool.filter((e) => devDomains.has(e.domain));
+    else if (cat === "sensors") pool = pool.filter((e) => sensorDomains.has(e.domain));
+    else if (cat === "automations") pool = pool.filter((e) => e.domain === "automation");
+    else if (cat === "scripts") pool = pool.filter((e) => e.domain === "script");
+    else if (cat === "scenes") pool = pool.filter((e) => e.domain === "scene");
+    if (this._feedbackOnlyMissing) {
+      pool = pool.filter((e) => !((this._descriptions[e.entity_id] || "").trim()));
+    }
+    return pool;
+  }
+
+  _getGwCatalogItems() {
+    const list = [];
+    for (const ent of this._entities || []) {
+      if (!this._isContextBuildable(ent)) continue;
+      list.push({
+        id: ent.entity_id,
+        name: ent.name || ent.entity_id,
+        domain: ent.domain,
+        area: ent.area_name || "Onbekend",
+        desc: (this._descriptions[ent.entity_id] || ent.enriched_description || "").trim(),
+      });
+    }
+    for (const dash of this._dashboards || []) {
+      for (const view of dash.views || []) {
+        list.push({
+          id: `dashboard:${dash.url_path}:${view.path}`,
+          name: `${dash.title} / ${view.title}`,
+          domain: "dashboard_view",
+          area: "Dashboard",
+          desc: "",
+        });
+      }
+    }
+    return list;
+  }
+
+  _buildGwContextPrompt(batch) {
+    if (!batch || batch.length === 0) return "";
+    const logicDomains = new Set(["automation", "script", "scene"]);
+    const spatialMap = this._buildDeviceSpatialMap ? this._buildDeviceSpatialMap() : {};
+    const blocks = batch.map((item) => {
+      const note = this._gwUserNotes[item.entity_id] || {};
+      const spatial = spatialMap[item.entity_id];
+      const areaLabel = (note.area || "").trim() || spatial?.area_name || item.area_name || "Onbekend";
+      const currentDesc = (this._descriptions[item.entity_id] || "").trim();
+      const lines = [
+        `### ${item.entity_id} — ${item.name || item.entity_id} (${item.domain})`,
+        `- Kamer/plek: ${areaLabel}`,
+      ];
+      if (spatial?.floor_name) lines.push(`- Verdieping: ${spatial.floor_name}`);
+      if ((note.role || "").trim()) lines.push(`- Antwoord van gebruiker (functie/doel): "${note.role.trim()}"`);
+      if (currentDesc) lines.push(`- Huidige uitleg: "${currentDesc}"`);
+      if (logicDomains.has(item.domain)) {
+        const cached = this._yamlCache?.get(item.entity_id);
+        const yaml = cached?.yaml || `entity_id: ${item.entity_id}\nstate: ${item.state || "onbekend"}`;
+        lines.push(`\`\`\`yaml\n${yaml}\n\`\`\``);
+      } else {
+        lines.push(`- Huidige staat: ${item.state || "onbekend"}`);
+      }
+      return lines.join("\n");
+    });
+    const exampleId = batch[0].entity_id;
+    return [
+      "Je helpt me een heldere Home Context-bibliotheek op te bouwen voor mijn Home Assistant-woning.",
+      "Schrijf voor elk onderdeel hieronder één beknopte, duidelijke Nederlandse beschrijving (max. 140 tekens) waarin staat wat het is, waar het staat en waarvoor het dient. Verwerk de antwoorden van de gebruiker als die er staan.",
+      "",
+      "BELANGRIJK: Antwoord UITSLUITEND met één geldig JSON-object in één apart ```json codeblok (zonder extra tekst ervoor of erna), zodat ik het in één klik kan kopiëren:",
+      "```json",
+      "{",
+      `  "${exampleId}": "Korte uitleg van plek, functie en doel"`,
+      "}",
+      "```",
+      "",
+      `Onderdelen om van context te voorzien (${batch.length} stuks):`,
+      "",
+      blocks.join("\n\n"),
+    ].join("\n");
+  }
+
+  _buildGwRound1Prompt(goalTitle) {
+    const catalog = this._getGwCatalogItems();
+    const lines = catalog.map((item) => {
+      const parts = [`- ${item.id} | ${item.name} | type:${item.domain} | kamer:${item.area}`];
+      if (item.desc) parts.push(`uitleg:"${item.desc.replace(/\s+/g, " ").slice(0, 140)}"`);
+      return parts.join(" | ");
+    });
+    const cleanIdea = (this._gwWish || "").trim() || "Kies de meest logische lampen, sensoren, scenes of automations voor deze taak.";
+    return [
+      "Je bent een slimme voorselectie-assistent voor HomeContext (Home Assistant).",
+      "Ronde 1 van 2: bepaal op basis van de globale wens en de catalogus hieronder WELKE exacte onderdelen (entity_id of dashboard:...) nodig zijn om deze taak goed uit te voeren.",
+      "Schrijf nog GEEN YAML. Kies alleen IDs die letterlijk in de catalogus staan en wees ruim genoeg maar zonder onnodige ruis.",
+      "",
+      `Taaktype: ${goalTitle}`,
+      `Globale wens van de gebruiker: "${cleanIdea}"`,
+      "",
+      "BELANGRIJK: Antwoord UITSLUITEND met één geldig JSON-object in één apart ```json codeblok (zonder extra tekst ervoor of erna), zodat ik het in één klik kan kopiëren:",
+      "```json",
+      "{",
+      '  "selected_ids": ["light.voorbeeld", "scene.voorbeeld"],',
+      '  "summary": "Korte Nederlandse uitleg waarom je deze onderdelen kiest.",',
+      '  "missing_context": ["Optionele vraag of ontbrekende info die je nog wilt weten"]',
+      "}",
+      "```",
+      "",
+      `Beschikbare onderdelen in dit huis (${lines.length} stuks):`,
+      lines.join("\n"),
+    ].join("\n");
+  }
+
+  _parseGwSmartSelection(rawText) {
+    const trimmed = (rawText || "").trim();
+    if (!trimmed) {
+      return { ok: false, error: "Plak eerst het JSON-antwoord uit Gemini, ChatGPT of Claude.", selectedIds: [], summary: "", missingContext: [], unknownIds: [] };
+    }
+    const ext = this._extractCodeBlock(trimmed);
+    let parsed;
+    try {
+      parsed = JSON.parse(ext.content);
+    } catch {
+      return { ok: false, error: "Geen geldige JSON herkend. Kopieer het ```json codeblok van de AI.", selectedIds: [], summary: "", missingContext: [], unknownIds: [] };
+    }
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object"
+        ? parsed.selected_ids || parsed.selectedIds || parsed.entity_ids || parsed.entities
+        : null;
+    if (!Array.isArray(rawList)) {
+      return { ok: false, error: 'Geen "selected_ids" lijst gevonden in de JSON.', selectedIds: [], summary: "", missingContext: [], unknownIds: [] };
+    }
+    const known = new Set(this._getGwCatalogItems().map((i) => i.id));
+    const selectedIds = [];
+    const unknownIds = [];
+    const seen = new Set();
+    for (const item of rawList) {
+      const id = typeof item === "string" ? item.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (known.size > 0 && !known.has(id)) {
+        unknownIds.push(id);
+        continue;
+      }
+      selectedIds.push(id);
+    }
+    const summary = parsed && typeof parsed === "object" && typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+    const missingContext = parsed && typeof parsed === "object" && Array.isArray(parsed.missing_context)
+      ? parsed.missing_context.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+      : [];
+    return {
+      ok: selectedIds.length > 0,
+      error: selectedIds.length === 0 ? (unknownIds.length > 0 ? "De AI gaf geen IDs terug die in dit huis bestaan." : 'Er stonden geen onderdelen in "selected_ids".') : null,
+      selectedIds,
+      summary,
+      missingContext,
+      unknownIds,
+    };
+  }
+
+  _buildGwRound2Prompt() {
+    const prevSelected = new Set(this._selectedIds);
+    const prevQuestion = this._question;
+    this._selectedIds = new Set(this._gwConfirmedIds);
+    const parts = [];
+    if (this._gwGoal === "scene") {
+      parts.push("Ontwerp of pas de Home Assistant scene aan met precies de geselecteerde lampen/apparaten en scenes hieronder.");
+    } else if (this._gwGoal === "debug") {
+      parts.push("Analyseer waarom de geselecteerde automations/scripts niet goed werken en geef een veilige, verbeterde YAML.");
+    } else if (this._gwGoal === "dashboard") {
+      parts.push("Verbeter het geselecteerde dashboard-onderdeel in Lovelace YAML op basis van de geselecteerde apparaten.");
+    }
+    const detail = (this._gwDetailWish || this._gwWish || "").trim();
+    if (detail) parts.push(detail);
+    this._question = parts.join("\n\n");
+    this._outputDirty = false;
+    this._rebuildOutput();
+    const result = this._ensureCodeBlockNote(this._outputText, "yaml");
+    // Restore Studio state cleanly
+    this._selectedIds = prevSelected;
+    this._question = prevQuestion;
+    this._outputDirty = false;
+    this._rebuildOutput();
+    return result;
+  }
+
+  async _prepareGuidedPrompt() {
+    this._gwPreparing = true;
+    this._render();
+    try {
+      if (this._gwGoal === "descriptions") {
+        const batch = this._getGwContextCandidates().slice(0, 12);
+        const logicDomains = new Set(["automation", "script", "scene"]);
+        await Promise.all(
+          batch
+            .filter((item) => logicDomains.has(item.domain))
+            .map((item) =>
+              this._fetchYamlForMeta(item.entity_id, { kind: item.domain, itemId: item.entity_id })
+            )
+        );
+        this._gwPreparedPrompt = this._buildGwContextPrompt(batch);
+      } else if (this._gwGoal === "floorplan") {
+        const floor =
+          this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0] || null;
+        this._gwPreparedPrompt = floor
+          ? this._ensureCodeBlockNote(this._buildFloorplanLayoutPrompt(this._gwWish, floor), "json")
+          : "";
+      } else {
+        const titles = { scene: "Scène ontwerpen", debug: "Probleem oplossen", dashboard: "Dashboard verbeteren", custom: "Vrije vraag" };
+        this._gwPreparedPrompt = this._buildGwRound1Prompt(titles[this._gwGoal] || "Vrije vraag");
+      }
+    } finally {
+      this._gwPreparing = false;
+      this._render();
+    }
+  }
+
   _renderStartView() {
-    const enrichable = this._entities.filter(
-      (e) => e.domain === "automation" || e.domain === "script" || e.domain === "scene"
-    );
-    const doneCount = enrichable.filter((e) => Boolean(this._descriptions[e.entity_id])).length;
-    const missingCount = Math.max(0, enrichable.length - doneCount);
+    const coverage = this._computeContextCoverage();
     const floorCount = (this._floorplans || []).length;
-    const roomCount = (this._floorplans || []).reduce(
-      (sum, f) => sum + ((f.rooms || []).length),
-      0
-    );
+    const roomCount = coverage.roomsCount;
     const mappedDevices = (this._floorplans || []).reduce(
-      (sum, f) => sum + ((f.devices || []).length),
+      (sum, f) => sum + (f.devices || []).length,
       0
     );
 
-    const recAction =
-      missingCount > 0
-        ? { action: "manage:1", label: "Begin met uitleg toevoegen" }
-        : roomCount === 0
-          ? { action: "floorplan:1", label: "Begin met je plattegrond" }
-          : { action: "studio:none:1", label: "Bouw je eerste prompt" };
-
-    const steps = [
-      {
-        num: "01",
-        title: "Geef automations, scripts en scenes eerst korte uitleg",
-        desc: "Laat een AI eenmalig in gewoon Nederlands opschrijven wat elk onderdeel doet. Daarna snapt elke vervolgvraag het zonder steeds alle YAML te hoeven lezen.",
-        meta: missingCount > 0 ? `${missingCount} zonder uitleg` : "Alle items hebben uitleg",
-        btn: "Open Beheer",
-        action: "manage:1",
-      },
-      {
-        num: "02",
-        title: "Teken je kamers en plaats je apparaten",
-        desc: "Breng je verdiepingen, deuren en ramen in kaart en sleep lampen en sensoren op hun plek. Zo weet AI precies wat er naast de bank of bij het raam hangt.",
-        meta: `${roomCount} ${roomCount === 1 ? "kamer" : "kamers"} · ${mappedDevices} apparaten`,
-        btn: "Open Plattegrond",
-        action: "floorplan:1",
-      },
-      {
-        num: "03",
-        title: "Stel een schone prompt samen in Context Studio",
-        desc: "Kies je doel, vink alleen de relevante onderdelen aan en kopieer de kant-en-klare prompt — met privacy-maskering en zonder technische ruis.",
-        meta: this._selectedIds.size > 0 ? `${this._selectedIds.size} al gekozen` : "Klaar om te starten",
-        btn: "Open Context Studio",
-        action: "studio:none:1",
-      },
+    const goals = [
+      { id: "descriptions", num: "01", title: "Huiscontext opbouwen", desc: "Beschrijf lampen, apparaten, sensoren, scenes en automations met korte vragen.", format: "json", isTwoRound: false, icon: this._domainIconSvg("automation", 15) },
+      { id: "floorplan", num: "02", title: "Plattegrond aanpassen", desc: "Kamers toevoegen, verplaatsen of indelen met hulp van AI.", format: "json", isTwoRound: false, icon: this._domainIconSvg("other", 15) },
+      { id: "scene", num: "03", title: "Scène ontwerpen", desc: "Ronde 1 kiest de juiste lampen & scenes, ronde 2 schrijft de YAML.", format: "yaml", isTwoRound: true, preset: "scene_builder", icon: this._domainIconSvg("scene", 15) },
+      { id: "debug", num: "04", title: "Probleem oplossen", desc: "Ronde 1 zoekt betrokken automations & sensoren, ronde 2 lost het op.", format: "yaml", isTwoRound: true, preset: "debug_issue", icon: this._domainIconSvg("script", 15) },
+      { id: "dashboard", num: "05", title: "Dashboard verbeteren", desc: "Ronde 1 pakt de juiste view & apparaten, ronde 2 maakt de kaart strakker.", format: "yaml", isTwoRound: true, preset: "dashboard_card_edit", icon: this._domainIconSvg("other", 15) },
+      { id: "custom", num: "06", title: "Vrije vraag", desc: "Ronde 1 selecteert de benodigde context, ronde 2 beantwoordt je detailvraag.", format: "yaml", isTwoRound: true, preset: "none", icon: this._domainIconSvg("light", 15) },
     ];
+    const activeGoal = goals.find((g) => g.id === this._gwGoal) || goals[0];
+    const isTwoRound = activeGoal.isTwoRound;
+    const activeFloor =
+      this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0] || null;
+    const step = this._gwStep || 1;
+    const dirClass = this._gwDir === "back" ? "hc-wiz-enter-back" : "hc-wiz-enter-fwd";
 
-    const shortcuts = [
-      {
-        title: "Scène ontwerpen",
-        desc: "Maak een licht- of sfeerscène op basis van je lampen en kamers.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/></svg>`,
-        action: "studio:scene_builder:1",
-      },
-      {
-        title: "Probleem oplossen",
-        desc: "Stuur een automation met optionele fouttrace door naar een AI.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg>`,
-        action: "studio:debug_issue:1",
-      },
-      {
-        title: "Dashboard verbeteren",
-        desc: "Exporteer één tabblad of kaart en vraag om een strakkere indeling.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>`,
-        action: "studio:dashboard_card_edit:1",
-      },
-      {
-        title: "Plattegrond tekenen",
-        desc: "Maak verdiepingen, kamers, deuren en ramen of importeer via AI.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>`,
-        action: "floorplan:1",
-      },
-      {
-        title: "Apparaten plaatsen",
-        desc: "Zet je lampen en sensoren op hun echte plek in de plattegrond.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
-        action: "floorplan:3",
-      },
-      {
-        title: "Privacy & kaarten instellen",
-        desc: "Kies welke gegevens gemaskeerd worden en welke custom cards je gebruikt.",
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`,
-        action: "manage:4",
-      },
+    const railSteps = isTwoRound
+      ? [
+          { num: 1, code: "01", label: "Doel" },
+          { num: 2, code: "02", label: "Globaal idee" },
+          { num: 3, code: "03", label: "Ronde 1 · AI" },
+          { num: 4, code: "04", label: "Controle & detail" },
+          { num: 5, code: "05", label: "Resultaat" },
+        ]
+      : [
+          { num: 1, code: "01", label: "Doel" },
+          { num: 2, code: "02", label: "Instellen" },
+          { num: 3, code: "03", label: "Naar AI" },
+          { num: 4, code: "04", label: "Resultaat" },
+        ];
+
+    const ctxCats = [
+      { id: "all_missing", label: "Alles wat mist" },
+      { id: "devices", label: "Lampen & apparaten" },
+      { id: "sensors", label: "Sensoren" },
+      { id: "automations", label: "Automations" },
+      { id: "scripts", label: "Scripts" },
+      { id: "scenes", label: "Scenes" },
     ];
+    const ctxCandidates = this._getGwContextCandidates();
+    const ctxBatch = ctxCandidates.slice(0, 12);
 
-    const arrowSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>`;
+    const catalogItems = this._getGwCatalogItems();
+    const catalogById = new Map(catalogItems.map((i) => [i.id, i]));
+    const domainLabels = {
+      light: "Lamp", switch: "Schakelaar", sensor: "Sensor", binary_sensor: "Sensor",
+      climate: "Klimaat", cover: "Zonwering", fan: "Ventilator", media_player: "Media",
+      lock: "Slot", vacuum: "Stofzuiger", automation: "Automation", script: "Script",
+      scene: "Scène", dashboard_view: "Dashboard",
+    };
+
+    const currentPrompt =
+      this._gwPreparedPrompt ||
+      (this._gwGoal === "floorplan" && activeFloor
+        ? this._ensureCodeBlockNote(this._buildFloorplanLayoutPrompt(this._gwWish, activeFloor), "json")
+        : this._gwGoal === "descriptions"
+          ? this._buildGwContextPrompt(ctxBatch)
+          : this._buildGwRound1Prompt(activeGoal.title));
+    const tokenEstimate = Math.ceil((currentPrompt || "").length / 4);
+    const round2Prompt = isTwoRound && step === 4 ? this._buildGwRound2Prompt() : "";
+    const round2Tokens = Math.ceil((round2Prompt || "").length / 4);
+
+    // Extra search items for Step 4 checklist
+    const chosenSet = new Set(this._gwConfirmedIds);
+    const q = (this._gwExtraSearch || "").trim().toLowerCase();
+    const extraMatches = catalogItems
+      .filter((item) => !chosenSet.has(item.id))
+      .filter((item) => !q || item.name.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || item.area.toLowerCase().includes(q))
+      .slice(0, q ? 12 : 8);
+
+    // Final step previews
+    let descPreview = null;
+    if (this._gwGoal === "descriptions" && this._gwPasteText.trim()) {
+      const ext = this._extractCodeBlock(this._gwPasteText);
+      try {
+        const parsed = JSON.parse(ext.content);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const entries = {};
+          const known = new Set(this._entities.map((e) => e.entity_id));
+          const unknown = [];
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v !== "string" || !v.trim()) continue;
+            if (known.size > 0 && !known.has(k)) unknown.push(k);
+            entries[k.trim()] = v.trim();
+          }
+          descPreview = Object.keys(entries).length > 0
+            ? { ok: true, entries, unknown }
+            : { ok: false, error: "Geen geldige beschrijvingen gevonden in het JSON-blok." };
+        } else {
+          descPreview = { ok: false, error: "Verwacht een JSON-object met entity_id en uitleg." };
+        }
+      } catch {
+        descPreview = { ok: false, error: "Ongeldige JSON. Controleer of je het hele codeblok hebt gekopieerd." };
+      }
+    }
+
+    const floorPreview =
+      this._gwGoal === "floorplan" && activeFloor && this._gwPasteText.trim()
+        ? this._parseFloorplanLayoutJson(this._gwPasteText, activeFloor)
+        : null;
+
+    const yamlPreview =
+      isTwoRound && this._gwPasteText.trim()
+        ? this._extractCodeBlock(this._gwPasteText)
+        : null;
+
+    const hasRestore =
+      this._gwGoal === "descriptions"
+        ? Boolean(this._gwDescSnapshot)
+        : this._gwGoal === "floorplan"
+          ? Boolean(this._gwFloorSnapshot)
+          : false;
+
+    const floorSuggestions = [
+      "Voeg een hal toe aan de voorzijde",
+      "Maak de woonkamer 1 meter breder",
+      "Zet ramen langs de raamkant",
+      "Voeg deuren toe tussen alle kamers",
+    ];
+    const taskSuggestions = {
+      scene: ["De lampen in de woonkamer warmer en zachter zetten", "Filmavond met gedimde sfeerverlichting", "Helder werklicht voor overdag"],
+      debug: ["Een lichtautomation gaat niet betrouwbaar af", "Lampen blijven soms aan staan in de avond", "Controleer de trigger en geef een veilige fallback"],
+      dashboard: ["Overzichtelijke mobiele weergave van de woonkamer", "Strakkere knoppen voor verlichting en scenes", "Minder drukte op het hoofdscherm"],
+      custom: ["Kijk welke automations elkaar kunnen tegenwerken", "Vat mijn woonkameropstelling kort samen", "Stel slimme verbeteringen voor"],
+    };
+
+    const canStep2Next =
+      this._gwGoal === "descriptions"
+        ? ctxBatch.length > 0
+        : this._gwGoal === "floorplan"
+          ? Boolean(activeFloor)
+          : true;
+
+    const isFinalStep = (!isTwoRound && step === 4) || (isTwoRound && step === 5);
+
+    const renderLaunchPanel = (mode, tokens, caption) => `
+      <div class="gw-panel">
+        <div class="gw-panel-top">
+          <span class="mg-list-title">${this._escapeHtml(caption)}</span>
+          <span class="meta">${this._gwCopying ? "Bezig met kopiëren…" : `~${tokens.toLocaleString()} tokens · kopieert eerst volledig`}</span>
+        </div>
+        <div class="gw-ai-btns">
+          <button type="button" class="btn-primary" data-gw-launch="gemini" data-gw-mode="${mode}" ${this._gwCopying ? "disabled" : ""}>
+            ${this._gwCopying ? "Kopiëren…" : "Kopieer → Gemini ↗"}
+          </button>
+          <button type="button" class="btn-secondary" data-gw-launch="chatgpt" data-gw-mode="${mode}" ${this._gwCopying ? "disabled" : ""}>
+            Kopieer → ChatGPT ↗
+          </button>
+          <button type="button" class="btn-secondary" data-gw-launch="claude" data-gw-mode="${mode}" ${this._gwCopying ? "disabled" : ""}>
+            Kopieer → Claude ↗
+          </button>
+          <button type="button" class="btn-secondary" data-gw-launch="copy" data-gw-mode="${mode}" ${this._gwCopying ? "disabled" : ""}>
+            Alleen kopiëren
+          </button>
+        </div>
+        ${this._gwCopyStatus && !this._gwCopyStatus.ok ? `<p class="meta" style="color:#d97706;margin:0;">${this._escapeHtml(this._gwCopyStatus.message)}</p>` : ""}
+        <div class="gw-disclosure">
+          <button type="button" class="link-quiet" id="gwTogglePromptBtn">
+            ${this._gwShowPrompt ? "▾ Verberg volledige prompt" : "▸ Bekijk volledige prompt"}
+          </button>
+          ${this._gwShowPrompt ? `<textarea readonly rows="8" class="mono mg-textarea" style="margin-top:8px;">${this._escapeHtml(mode === "round2" ? round2Prompt : currentPrompt)}</textarea>` : ""}
+        </div>
+      </div>
+    `;
 
     return `
-      <section class="start-shell hc-wiz-enter-fwd">
-        <div class="start-hero">
-          <div class="start-hero-copy">
-            <p class="mg-summary-line">
-              <span>${doneCount}/${enrichable.length} uitleg klaar</span>
-              <span aria-hidden="true" style="margin:0 6px;opacity:0.5;">·</span>
-              <span>${floorCount} ${floorCount === 1 ? "verdieping" : "verdiepingen"}</span>
-              <span aria-hidden="true" style="margin:0 6px;opacity:0.5;">·</span>
-              <span>${mappedDevices} apparaten op kaart</span>
-            </p>
-            <h1 class="start-title">Haal meer uit AI voor je Home Assistant.</h1>
-            <p class="start-lead">
-              HomeContext helpt je in een paar klikken een schone, veilige prompt samenstellen voor ChatGPT, Claude of Gemini — zodat de AI je huis, kamers en automations echt begrijpt. Alles werkt zonder API-sleutel en blijft lokaal in Home Assistant.
-            </p>
-          </div>
-          <div class="start-hero-actions">
-            <button type="button" class="btn-primary start-cta" data-start-action="${recAction.action}">
-              <span>${recAction.label}</span>
-              ${arrowSvg}
-            </button>
-            <button type="button" class="start-text-link" data-start-action="studio:none:1">
-              Direct naar Context Studio
-            </button>
-          </div>
+      <section class="gw-shell">
+        <div class="gw-rail" role="navigation" aria-label="Wizard stappen">
+          ${railSteps
+            .map((rs, idx) => {
+              const active = step === rs.num;
+              const done = step > rs.num;
+              return `
+                <button type="button" class="gw-rail-btn ${active ? "active" : ""} ${done ? "done" : ""}" data-gw-step="${rs.num}">
+                  <span class="gw-rail-num">${done ? "✓" : rs.code}</span>
+                  <span>${rs.label}</span>
+                </button>
+                ${idx < railSteps.length - 1 ? `<span class="gw-rail-line ${step > rs.num ? "done" : ""}" aria-hidden="true"></span>` : ""}
+              `;
+            })
+            .join("")}
         </div>
 
-        <div class="start-section">
-          <div class="start-section-head">
-            <h2 class="start-h2">Aanbevolen volgorde voor het beste resultaat</h2>
-            <p class="start-sub">Als je eerst de context van je huis op orde zet, worden alle prompts daarna korter en veel slimmer.</p>
-          </div>
-          <div class="start-order-list">
-            ${steps
-              .map(
-                (item) => `
-              <div class="start-order-row">
-                <div class="start-order-left">
-                  <span class="start-order-num">${item.num}</span>
-                  <div class="start-order-copy">
-                    <h3 class="start-order-title">${this._escapeHtml(item.title)}</h3>
-                    <p class="start-order-desc">${this._escapeHtml(item.desc)}</p>
-                  </div>
+        <div class="gw-stage ${dirClass}">
+          ${
+            step === 1
+              ? `
+                <div class="gw-head">
+                  <p class="gw-kicker">HomeContext · Begeleide wizard</p>
+                  <h1 class="gw-title">Wat wil je vandaag doen?</h1>
+                  <p class="gw-sub">Bouw eerst de context van je huis op, of laat de AI in twee korte rondes eerst de juiste lampen en scenes kiezen en daarna de YAML maken.</p>
                 </div>
-                <div class="start-order-right">
-                  <span class="start-order-meta">${this._escapeHtml(item.meta)}</span>
-                  <button type="button" class="start-inline-link" data-start-action="${item.action}">
-                    <span>${this._escapeHtml(item.btn)}</span>
-                    ${arrowSvg}
+
+                ${
+                  coverage.missing > 0
+                    ? `<div class="gw-onboard">
+                         <div class="gw-onboard-copy">
+                           <div class="gw-onboard-top">
+                             <span class="gw-kicker" style="margin:0;">Beste eerste stap</span>
+                             <span class="meta">· Huiscontext ${coverage.percent}% opgebouwd (${coverage.done}/${coverage.total})</span>
+                           </div>
+                           <strong style="font-size:14px;">Vul eerst kort aan wat je lampen, apparaten, sensoren en scenes doen.</strong>
+                           <span class="meta">Zo weet Gemini of ChatGPT bij elke toekomstige vraag precies welke lamp in welke kamer hangt.</span>
+                           <div class="gw-progress-track"><div class="gw-progress-fill" style="width:${coverage.percent}%"></div></div>
+                         </div>
+                         <button type="button" class="btn-primary" id="gwJumpContextBtn">Context opbouwen →</button>
+                       </div>`
+                    : ""
+                }
+
+                <div class="gw-goal-grid">
+                  ${goals
+                    .map(
+                      (g) => `
+                    <button type="button" class="gw-goal-card ${this._gwGoal === g.id ? "active" : ""}" data-gw-goal="${g.id}">
+                      <div class="gw-goal-top">
+                        <span class="gw-goal-num">${g.num}</span>
+                        <span class="gw-goal-icon">${g.icon}</span>
+                      </div>
+                      <div class="gw-goal-body">
+                        <strong class="gw-goal-title">${this._escapeHtml(g.title)}</strong>
+                        <span class="gw-goal-desc">${this._escapeHtml(g.desc)}</span>
+                      </div>
+                    </button>`
+                    )
+                    .join("")}
+                </div>
+
+                <div class="mg-footer">
+                  <span class="meta">Apparaten ${coverage.devicesDone}/${coverage.devicesTotal} · Logica ${coverage.logicDone}/${coverage.logicTotal} · ${roomCount} kamers · ${mappedDevices} op kaart</span>
+                  <button type="button" class="btn-primary" data-gw-next="2">Volgende →</button>
+                </div>
+              `
+              : step === 2
+                ? `
+                <div class="gw-head">
+                  <p class="gw-kicker">${activeGoal.num} · ${this._escapeHtml(activeGoal.title)}</p>
+                  <h1 class="gw-title">${
+                    this._gwGoal === "descriptions"
+                      ? "Geef je huis context."
+                      : this._gwGoal === "floorplan"
+                        ? "Welke plattegrond pas je aan?"
+                        : "Beschrijf globaal wat je wilt."
+                  }</h1>
+                  <p class="gw-sub">${
+                    this._gwGoal === "descriptions"
+                      ? "Kies een groep en vul optioneel kort per item in waar het staat en wat het doet. De AI maakt er daarna nette, vaste beschrijvingen van."
+                      : this._gwGoal === "floorplan"
+                        ? "Je volledige huidige plattegrond gaat automatisch mee als context in meters."
+                        : "Je hoeft nog niets aan te vinken: in ronde 1 kiest de AI automatisch welke lampen, scenes en automations nodig zijn."
+                  }</p>
+                </div>
+
+                ${
+                  this._gwGoal === "descriptions"
+                    ? `
+                      <div class="gw-panel">
+                        <div class="gw-cat-grid">
+                          ${ctxCats
+                            .map((cat) => `<button type="button" class="mg-cat-card ${this._gwContextCat === cat.id ? "active" : ""}" data-gw-ctxcat="${cat.id}"><span class="mg-cat-title">${cat.label}</span></button>`)
+                            .join("")}
+                        </div>
+                        <label class="mg-switch-row mg-border-y">
+                          <div>
+                            <div style="font-size:13.5px;font-weight:500;">Alleen onderdelen zonder uitleg</div>
+                            <div class="meta">${ctxCandidates.length === 0 ? "Alles in deze groep heeft al een beschrijving." : `Batch van ${ctxBatch.length} uit ${ctxCandidates.length} onderdelen`}</div>
+                          </div>
+                          <input type="checkbox" class="mg-switch-input" id="gwOnlyMissing" ${this._feedbackOnlyMissing ? "checked" : ""} />
+                          <span class="mg-switch-track" aria-hidden="true"><span class="mg-switch-thumb"></span></span>
+                        </label>
+                      </div>
+
+                      ${
+                        ctxBatch.length > 0
+                          ? `<div class="gw-panel">
+                               <div class="gw-panel-top">
+                                 <div>
+                                   <strong class="mg-list-title">Korte vragenlijst (optioneel)</strong>
+                                   <div class="meta">Vul kort in waar een lamp of apparaat voor dient. Leeg laten mag ook: de AI doet dan een voorstel.</div>
+                                 </div>
+                                 <button type="button" class="link-quiet" id="gwToggleQBtn">${this._gwShowQuestionnaire ? "Inklappen" : "Uitklappen"}</button>
+                               </div>
+                               ${
+                                 this._gwShowQuestionnaire
+                                   ? `<div class="gw-q-list">
+                                        ${ctxBatch
+                                          .map((item) => {
+                                            const note = this._gwUserNotes[item.entity_id] || {};
+                                            return `
+                                              <div class="gw-q-row">
+                                                <div class="gw-q-meta">
+                                                  <strong>${this._escapeHtml(item.name || item.entity_id)}</strong>
+                                                  <span class="meta mono">${this._escapeHtml(domainLabels[item.domain] || item.domain)} · ${this._escapeHtml(item.entity_id)}</span>
+                                                </div>
+                                                <input type="text" class="hc-input" data-gw-note-area="${this._escapeHtml(item.entity_id)}" value="${this._escapeHtml(note.area || "")}" placeholder="${this._escapeHtml(item.area_name || "Kamer / plek…")}" />
+                                                <input type="text" class="hc-input" data-gw-note-role="${this._escapeHtml(item.entity_id)}" value="${this._escapeHtml(note.role || "")}" placeholder="Wat doet dit / waarvoor dient het?" />
+                                              </div>`;
+                                          })
+                                          .join("")}
+                                      </div>`
+                                   : ""
+                               }
+                             </div>`
+                          : ""
+                      }
+                    `
+                    : this._gwGoal === "floorplan"
+                      ? !activeFloor
+                        ? `<div class="mg-dashed-box">
+                             <p class="mg-empty-inline">Je hebt nog geen verdieping aangemaakt.</p>
+                             <button type="button" class="btn-secondary" data-start-action="floorplan:1">Open 2D Plattegrond →</button>
+                           </div>`
+                        : `<div class="gw-form-stack">
+                             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+                               <label for="gwFloorSelect" style="font-size:13.5px;font-weight:500;">Verdieping</label>
+                               <select id="gwFloorSelect" class="hc-select" style="min-width:220px;">
+                                 ${this._floorplans
+                                   .map((fl) => `<option value="${this._escapeHtml(fl.id)}" ${fl.id === activeFloor.id ? "selected" : ""}>${this._escapeHtml(fl.name)} (${fl.rooms?.length || 0} kamers)</option>`)
+                                   .join("")}
+                               </select>
+                             </div>
+                             <div class="gw-chip-row">
+                               ${floorSuggestions.map((s) => `<button type="button" class="gw-sug-chip" data-gw-sug="${this._escapeHtml(s)}">+ ${this._escapeHtml(s)}</button>`).join("")}
+                             </div>
+                             <textarea id="gwWishInput" class="mg-textarea" rows="4" placeholder='Bijv. "Maak de keuken 1 meter breder en voeg een deur toe tussen hal en woonkamer."'>${this._escapeHtml(this._gwWish)}</textarea>
+                           </div>`
+                      : `<div class="gw-form-stack">
+                           <div class="gw-chip-row">
+                             ${(taskSuggestions[this._gwGoal] || taskSuggestions.custom)
+                               .map((s) => `<button type="button" class="gw-sug-chip" data-gw-sug="${this._escapeHtml(s)}">+ ${this._escapeHtml(s)}</button>`)
+                               .join("")}
+                           </div>
+                           <textarea id="gwWishInput" class="mg-textarea" rows="4" placeholder="Bijv. De lampen in de woonkamer veranderen voor filmavond...">${this._escapeHtml(this._gwWish)}</textarea>
+                           <div class="mg-border-y" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:12px 0;">
+                             <span class="meta">Catalogus voor ronde 1: ${catalogItems.length} onderdelen (${coverage.done} met uitleg)</span>
+                             ${this._selectedIds.size > 0 ? `<button type="button" class="start-inline-link" id="gwUseStudioBtn">Sla ronde 1 over (${this._selectedIds.size} uit Studio) →</button>` : ""}
+                           </div>
+                         </div>`
+                }
+
+                <div class="mg-footer">
+                  <button type="button" class="link-quiet" data-gw-step="1">← Terug</button>
+                  <button type="button" class="btn-primary" id="gwToStep3Btn" ${!canStep2Next || this._gwPreparing ? "disabled" : ""}>
+                    ${this._gwPreparing ? "Voorbereiden…" : "Volgende →"}
                   </button>
                 </div>
-              </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-
-        <div class="start-section-plain">
-          <div class="start-section-head">
-            <h2 class="start-h2">Wat kun je er allemaal mee?</h2>
-            <p class="start-sub">Spring direct naar het juiste onderdeel.</p>
-          </div>
-          <div class="start-shortcut-grid">
-            ${shortcuts
-              .map(
-                (sc) => `
-              <button type="button" class="start-shortcut-card" data-start-action="${sc.action}">
-                <span class="start-shortcut-icon" aria-hidden="true">${sc.icon}</span>
-                <div class="start-shortcut-copy">
-                  <div class="start-shortcut-top">
-                    <span class="start-shortcut-title">${this._escapeHtml(sc.title)}</span>
-                    <span class="start-shortcut-arrow">${arrowSvg}</span>
-                  </div>
-                  <p class="start-shortcut-desc">${this._escapeHtml(sc.desc)}</p>
+              `
+                : step === 3
+                  ? `
+                <div class="gw-head">
+                  <p class="gw-kicker">${isTwoRound ? `Ronde 1 van 2 · ${this._escapeHtml(activeGoal.title)}` : `${activeGoal.num} · ${this._escapeHtml(activeGoal.title)}`}</p>
+                  <h1 class="gw-title">${isTwoRound ? "Laat de AI eerst de juiste onderdelen kiezen." : "Kopieer en open je AI."}</h1>
+                  <p class="gw-sub">${
+                    isTwoRound
+                      ? "We sturen je volledige overzicht mee (inclusief kamers en uitleg). De AI geeft een JSON-selectie terug die je in stap 04 eerst controleert."
+                      : "De prompt wordt eerst volledig gekopieerd. Daarna opent de gekozen AI en springt deze wizard direct naar stap 04."
+                  }</p>
                 </div>
-              </button>`
-              )
-              .join("")}
-          </div>
+
+                ${renderLaunchPanel("round1", tokenEstimate, isTwoRound ? "Ronde 1 · Voorselectie" : "Kopieer & open AI")}
+
+                <div class="mg-footer">
+                  <button type="button" class="link-quiet" data-gw-step="2">← Terug</button>
+                  <button type="button" class="link-quiet" data-gw-step="4">${isTwoRound ? "Ik heb de AI-selectie al →" : "Ik heb al een antwoord →"}</button>
+                </div>
+              `
+                  : step === 4 && isTwoRound
+                    ? `
+                <div class="gw-head">
+                  <p class="gw-kicker">04 · Selectie controleren &amp; detailvraag</p>
+                  <h1 class="gw-title">Kloppen deze onderdelen?</h1>
+                  <p class="gw-sub">Plak eerst het JSON-antwoord uit ronde 1. Pas de vinkjes gerust aan, schrijf nu precies wat je gedaan wilt hebben en verstuur ronde 2 met alle context.</p>
+                </div>
+
+                ${
+                  this._gwCopyStatus?.ok
+                    ? `<p class="meta" style="color:#059669;margin:0;">${this._escapeHtml(this._gwCopyStatus.message)} ${
+                        this._gwCopyStatus.targetUrl
+                          ? `<a href="${this._escapeHtml(this._gwCopyStatus.targetUrl)}" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:600;">Opnieuw openen ↗</a>`
+                          : ""
+                      }</p>`
+                    : ""
+                }
+
+                <div class="gw-panel">
+                  <div class="gw-panel-top">
+                    <div class="gw-ai-btns" style="gap:8px;">
+                      <button type="button" class="btn-primary" id="gwPasteSelBtn">Plak AI-selectie uit klembord</button>
+                      <button type="button" class="btn-secondary" id="gwRestoreSelBtn" ${this._gwSelectionSnapshot ? "" : "disabled"}>Herstel vorige</button>
+                    </div>
+                    <button type="button" class="link-quiet" id="gwToggleSelManualBtn">${this._gwShowSelectionManual ? "Verberg tekstveld" : "Handmatig plakken"}</button>
+                  </div>
+
+                  ${
+                    this._gwShowSelectionManual
+                      ? `<div style="display:flex;flex-direction:column;gap:8px;">
+                           <textarea id="gwSelManualArea" class="mono mg-textarea" rows="4" placeholder='{"selected_ids": ["light.woonkamer_bank"], "summary": "..."}'>${this._escapeHtml(this._gwSelectionPasteText)}</textarea>
+                           <div><button type="button" class="btn-secondary" id="gwApplySelManualBtn">Selectie inlezen</button></div>
+                         </div>`
+                      : ""
+                  }
+
+                  ${this._gwSelectionError ? `<p class="meta" style="color:#dc2626;margin:0;">${this._escapeHtml(this._gwSelectionError)}</p>` : ""}
+                  ${this._gwVerifiedMsg ? `<p class="meta" style="color:#059669;font-weight:600;margin:0;">✓ ${this._escapeHtml(this._gwVerifiedMsg)}</p>` : ""}
+                  ${this._gwAiSummary ? `<div class="gw-note-box"><strong>Reden van de AI:</strong> ${this._escapeHtml(this._gwAiSummary)}</div>` : ""}
+                  ${
+                    this._gwAiMissing.length > 0
+                      ? `<div class="gw-note-box gw-note-warn">
+                           <strong>De AI mist mogelijk nog context:</strong>
+                           <ul style="margin:4px 0 6px;padding-left:18px;">${this._gwAiMissing.map((m) => `<li>${this._escapeHtml(m)}</li>`).join("")}</ul>
+                           <button type="button" class="start-inline-link" id="gwJumpContextFromWarnBtn">Direct huiscontext aanvullen →</button>
+                         </div>`
+                      : ""
+                  }
+                  ${this._gwAiUnknown.length > 0 ? `<p class="meta" style="color:#d97706;margin:0;">Onbekende IDs genegeerd: ${this._escapeHtml(this._gwAiUnknown.join(", "))}</p>` : ""}
+
+                  <div style="border-top:1px solid var(--hc-border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+                    <div class="gw-panel-top">
+                      <span class="mg-list-title">Geselecteerde onderdelen (${this._gwConfirmedIds.length})</span>
+                      ${this._gwConfirmedIds.length > 0 ? `<button type="button" class="link-quiet" id="gwClearSelBtn">Alles uitvinken</button>` : ""}
+                    </div>
+                    ${
+                      this._gwConfirmedIds.length === 0
+                        ? `<p class="meta" style="margin:0;">Nog niets aangevinkt. Plak de AI-selectie hierboven of voeg hieronder handmatig onderdelen toe.</p>`
+                        : `<div class="gw-check-list">
+                             ${this._gwConfirmedIds
+                               .map((id) => {
+                                 const item = catalogById.get(id);
+                                 if (!item) return "";
+                                 return `
+                                   <label class="gw-check-row">
+                                     <input type="checkbox" checked data-gw-toggle-id="${this._escapeHtml(id)}" />
+                                     <div class="gw-q-meta" style="flex:1;">
+                                       <strong>${this._escapeHtml(item.name)} <span class="meta" style="font-weight:400;">· ${this._escapeHtml(domainLabels[item.domain] || item.domain)} · ${this._escapeHtml(item.area)}</span></strong>
+                                       ${item.desc ? `<span class="meta">${this._escapeHtml(item.desc)}</span>` : ""}
+                                     </div>
+                                   </label>`;
+                               })
+                               .join("")}
+                           </div>`
+                    }
+                    <input type="text" id="gwExtraSearchInput" class="hc-input" value="${this._escapeHtml(this._gwExtraSearch)}" placeholder="Extra lamp, scène, sensor of automation toevoegen…" />
+                    ${
+                      (this._gwExtraSearch.trim() || this._gwConfirmedIds.length === 0) && extraMatches.length > 0
+                        ? `<div class="gw-chip-row">
+                             ${extraMatches
+                               .map((item) => `<button type="button" class="gw-sug-chip" data-gw-add-id="${this._escapeHtml(item.id)}">+ ${this._escapeHtml(item.name)} (${this._escapeHtml(item.area)})</button>`)
+                               .join("")}
+                           </div>`
+                        : ""
+                    }
+                  </div>
+                </div>
+
+                <div class="gw-panel">
+                  <label for="gwDetailWishInput" class="mg-list-title">Beschrijf nu precies wat je gedaan wilt hebben</label>
+                  <textarea id="gwDetailWishInput" class="mg-textarea" rows="4" placeholder="Bijv. Zet de banklamp op 35% (2400K), leeslamp uit en spots op 15%. Geef een transition van 2 seconden.">${this._escapeHtml(this._gwDetailWish)}</textarea>
+                </div>
+
+                ${renderLaunchPanel("round2", round2Tokens, `Ronde 2 · Volledige prompt (${this._gwConfirmedIds.length} onderdelen)`)}
+
+                <div class="mg-footer">
+                  <button type="button" class="link-quiet" data-gw-step="3">← Terug naar ronde 1</button>
+                  <button type="button" class="link-quiet" data-gw-step="5">Ik heb het eindresultaat al →</button>
+                </div>
+              `
+                    : isFinalStep
+                      ? `
+                <div class="gw-head" style="text-align:center;align-items:center;">
+                  <p class="gw-kicker">${isTwoRound ? "05 · Eindresultaat" : "04 · Resultaat & verifiëren"}</p>
+                  <h1 class="gw-title">Plak het resultaat.</h1>
+                  ${
+                    this._gwCopyStatus?.ok
+                      ? `<p class="meta" style="color:#059669;">${this._escapeHtml(this._gwCopyStatus.message)} ${
+                          this._gwCopyStatus.targetUrl
+                            ? `<a href="${this._escapeHtml(this._gwCopyStatus.targetUrl)}" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:600;">Opnieuw openen ↗</a>`
+                            : ""
+                        }</p>`
+                      : ""
+                  }
+                </div>
+
+                <div class="gw-panel gw-paste-center">
+                  <div class="gw-ai-btns" style="justify-content:center;">
+                    <button type="button" class="btn-primary" id="gwPasteBtn">Plak uit klembord</button>
+                    ${!isTwoRound ? `<button type="button" class="btn-secondary" id="gwRestoreBtn" ${hasRestore ? "" : "disabled"}>Herstel vorige</button>` : ""}
+                  </div>
+                  <p class="meta" style="margin:0;max-width:440px;">
+                    ${
+                      !isTwoRound
+                        ? "Leest het codeblok uit je klembord, laat eerst zien wat er gaat veranderen en maakt automatisch een herstelpunt."
+                        : "Haalt het YAML-codeblok uit je antwoord zodat je het direct kunt controleren en kopiëren voor Home Assistant."
+                    }
+                  </p>
+                  ${this._gwPasteError ? `<p class="meta" style="color:#dc2626;margin:0;">${this._escapeHtml(this._gwPasteError)}</p>` : ""}
+                  ${this._gwVerifiedMsg ? `<p class="meta" style="color:#059669;font-weight:600;margin:0;">✓ ${this._escapeHtml(this._gwVerifiedMsg)}</p>` : ""}
+                </div>
+
+                ${
+                  descPreview
+                    ? `<div class="gw-panel">
+                        ${
+                          descPreview.ok
+                            ? `<div class="gw-panel-top">
+                                 <div>
+                                   <strong class="mg-list-title">Voorbeeld: ${Object.keys(descPreview.entries).length} beschrijving(en) klaar</strong>
+                                   ${descPreview.unknown.length > 0 ? `<div class="meta" style="color:#d97706;">${descPreview.unknown.length} onbekende entity ID('s) gedetecteerd.</div>` : ""}
+                                 </div>
+                                 <button type="button" class="btn-primary" style="background:#059669;" id="gwVerifyApplyBtn">✓ Verifieer &amp; pas toe</button>
+                               </div>
+                               <div class="mg-rows mg-scroll-list">
+                                 ${Object.entries(descPreview.entries)
+                                   .map(
+                                     ([id, text]) => `
+                                   <div class="mg-row" style="flex-direction:column;gap:2px;">
+                                     <span class="mg-code">${this._escapeHtml(id)}</span>
+                                     ${this._descriptions[id] && this._descriptions[id] !== text ? `<span class="meta" style="text-decoration:line-through;">${this._escapeHtml(this._descriptions[id])}</span>` : ""}
+                                     <span class="mg-row-desc">${this._escapeHtml(text)}</span>
+                                   </div>`
+                                   )
+                                   .join("")}
+                               </div>`
+                            : `<p class="meta" style="color:#dc2626;margin:0;">${this._escapeHtml(descPreview.error)}</p>`
+                        }
+                      </div>`
+                    : ""
+                }
+
+                ${
+                  floorPreview
+                    ? `<div class="gw-panel">
+                        ${
+                          floorPreview.ok
+                            ? `<div class="gw-panel-top">
+                                 <div>
+                                   <strong class="mg-list-title">Voorbeeld voor ${this._escapeHtml(activeFloor.name)}</strong>
+                                   <div class="meta">Kamers: ${activeFloor.rooms?.length || 0} → ${floorPreview.rooms.length} · Openingen: ${(activeFloor.openings || []).length} → ${floorPreview.openings.length > 0 ? floorPreview.openings.length : (activeFloor.openings || []).length} · Maat: ${floorPreview.floorWidthM}×${floorPreview.floorDepthM}m</div>
+                                 </div>
+                                 <button type="button" class="btn-primary" style="background:#059669;" id="gwVerifyApplyBtn">✓ Verifieer &amp; pas toe</button>
+                               </div>
+                               <div style="display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--secondary-text-color,#64748b);border-top:1px solid var(--hc-border);padding-top:10px;">
+                                 ${floorPreview.rooms.map((r) => `<span>${this._escapeHtml(r.area_name || r.name || "Kamer")}</span>`).join("")}
+                               </div>`
+                            : `<p class="meta" style="color:#dc2626;margin:0;">${this._escapeHtml(floorPreview.error || "Ongeldige plattegrond-JSON.")}</p>`
+                        }
+                      </div>`
+                    : ""
+                }
+
+                ${
+                  yamlPreview
+                    ? `<div class="gw-panel">
+                        <div class="gw-panel-top">
+                          <span class="mg-list-title">${yamlPreview.wasFenced ? `Codeblok herkend (${this._escapeHtml(yamlPreview.language || "yaml")})` : "Geplakte tekst"}</span>
+                          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                            <button type="button" class="btn-secondary" id="gwCopyCodeBtn">${this._gwCodeCopied ? "✓ Gekopieerd" : "Kopieer code"}</button>
+                            <button type="button" class="btn-primary" style="background:#059669;" id="gwVerifyApplyBtn">✓ Verifieer</button>
+                          </div>
+                        </div>
+                        <pre class="mono" style="margin:0;max-height:220px;overflow:auto;padding:10px;border-radius:8px;background:color-mix(in srgb,var(--primary-text-color,#0f172a) 5%,transparent);font-size:11.5px;line-height:1.45;">${this._escapeHtml(yamlPreview.content)}</pre>
+                      </div>`
+                    : ""
+                }
+
+                <div class="gw-disclosure" style="border-top:1px solid var(--hc-border);padding-top:12px;">
+                  <button type="button" class="link-quiet" id="gwToggleManualBtn">
+                    ${this._gwShowManual ? "▾ Verberg handmatig plakken" : "▸ Antwoord bekijken of handmatig plakken"}
+                  </button>
+                  ${
+                    this._gwShowManual
+                      ? `<textarea id="gwManualPasteArea" class="mono mg-textarea" rows="6" style="margin-top:8px;" placeholder="Plak hier het ${activeGoal.format.toUpperCase()}-codeblok van Gemini, ChatGPT of Claude...">${this._escapeHtml(this._gwPasteText)}</textarea>`
+                      : ""
+                  }
+                </div>
+
+                <div class="mg-footer">
+                  <button type="button" class="link-quiet" data-gw-step="${isTwoRound ? 4 : 3}">← ${isTwoRound ? "Terug naar selectie & detail" : "Terug"}</button>
+                  <button type="button" class="start-inline-link" id="gwResetBtn">Nieuwe taak starten</button>
+                </div>
+              `
+                      : ""
+          }
         </div>
 
-        <div class="start-tips">
-          <div class="start-tip">
-            <h3 class="start-tip-title">100% lokaal &amp; zonder kosten</h3>
-            <p class="start-tip-desc">Geen API-sleutel nodig. Alle beschrijvingen en plattegronden blijven in Home Assistant.</p>
-          </div>
-          <div class="start-tip">
-            <h3 class="start-tip-title">Veilig delen</h3>
-            <p class="start-tip-desc">Gevoelige waarden zoals tokens, IP-adressen en locaties worden standaard afgeschermd.</p>
-          </div>
-          <div class="start-tip">
-            <h3 class="start-tip-title">Kortere, betere antwoorden</h3>
-            <p class="start-tip-desc">Technische ruis wordt standaard verborgen zodat je prompt overzichtelijk blijft.</p>
+        <div class="gw-shortcuts-bar">
+          <span class="meta">Liever direct naar een los onderdeel?</span>
+          <div style="display:flex;flex-wrap:wrap;gap:16px;">
+            <button type="button" class="gw-foot-link" data-start-action="studio:none:1">Context Studio →</button>
+            <button type="button" class="gw-foot-link" data-start-action="floorplan:1">2D Plattegrond (${roomCount} kamers) →</button>
+            <button type="button" class="gw-foot-link" data-start-action="manage:1">Beheer &amp; privacy →</button>
           </div>
         </div>
       </section>
@@ -4054,9 +4847,12 @@ class HomeContextPanel extends HTMLElement {
             ${
               this._feedbackExportPrompt
                 ? `<textarea class="mono mg-textarea" id="feedbackPromptArea" readonly rows="5">${this._escapeHtml(this._feedbackExportPrompt)}</textarea>
-                   <div>
-                     <button type="button" class="btn-primary" id="copyFeedbackPromptBtn">
-                       ${this._feedbackExportCopied ? "✓ Gekopieerd — plak in je AI" : "Kopieer prompt"}
+                   <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                     <button type="button" class="btn-primary" data-fb-launch="gemini">Kopieer → Gemini ↗</button>
+                     <button type="button" class="btn-secondary" data-fb-launch="chatgpt">Kopieer → ChatGPT ↗</button>
+                     <button type="button" class="btn-secondary" data-fb-launch="claude">Kopieer → Claude ↗</button>
+                     <button type="button" class="btn-secondary" id="copyFeedbackPromptBtn">
+                       ${this._feedbackExportCopied ? "✓ Gekopieerd" : "Alleen kopiëren"}
                      </button>
                    </div>`
                 : `<div class="mg-dashed-box">
@@ -4069,7 +4865,8 @@ class HomeContextPanel extends HTMLElement {
           <div class="mg-sub-block mg-divider-top">
             <label for="feedbackJsonInput" class="mg-list-title">Stap B · Plak het JSON-antwoord van je AI</label>
             <textarea id="feedbackJsonInput" class="mono mg-textarea" rows="4" placeholder='{"automation.voorbeeld": "Schakelt halverlichting aan bij beweging na zonsondergang"}'>${this._escapeHtml(this._feedbackJsonInput)}</textarea>
-            <div class="actions" style="justify-content:flex-start;gap:8px;">
+            <div class="actions" style="justify-content:flex-start;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn-primary" id="pasteFeedbackClipboardBtn">Plak uit klembord</button>
               <button type="button" class="btn-secondary" id="validateFeedbackBtn">Controleer antwoord</button>
               ${
                 this._feedbackParseResult?.ok
@@ -7251,29 +8048,91 @@ class HomeContextPanel extends HTMLElement {
         }
         @media (prefers-reduced-motion: reduce) {
           .hc-wiz-enter-fwd, .hc-wiz-enter-back { animation: none !important; }
-          .mg-progress-fill, .mg-switch-track, .mg-switch-thumb, .mg-step-btn, .mg-cat-card, .mg-card-btn, .cs-preset-card, .cs-item-row, .cs-source-row, .cs-switch-pill, .cs-switch-knob, .start-shortcut-card, .start-shortcut-icon, .start-shortcut-arrow { transition: none !important; }
+          .mg-progress-fill, .mg-switch-track, .mg-switch-thumb, .mg-step-btn, .mg-cat-card, .mg-card-btn, .cs-preset-card, .cs-item-row, .cs-source-row, .cs-switch-pill, .cs-switch-knob, .gw-goal-card { transition: none !important; }
         }
         /* Calm Start / Intro screen */
-        .start-shell {
+        .gw-shell {
           max-width: 900px;
           margin: 0 auto;
           display: flex;
           flex-direction: column;
-          gap: 44px;
-          padding: 20px 0 28px;
+          gap: 32px;
+          padding: 18px 0 28px;
         }
-        .start-hero {
+        .gw-rail {
           display: flex;
-          flex-direction: column;
-          gap: 20px;
-        }
-        .start-hero-copy {
-          max-width: 680px;
-          display: flex;
-          flex-direction: column;
+          align-items: center;
           gap: 10px;
+          overflow-x: auto;
+          scrollbar-width: none;
+          padding-bottom: 2px;
         }
-        .start-title {
+        .gw-rail::-webkit-scrollbar { display: none; }
+        .gw-rail-btn {
+          border: 0;
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 12.5px;
+          font-weight: 500;
+          padding: 4px 6px;
+          cursor: pointer;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .gw-rail-btn.active { color: var(--primary-text-color, #0f172a); font-weight: 600; }
+        .gw-rail-btn.done { color: var(--primary-text-color, #0f172a); }
+        .gw-rail-num {
+          width: 22px;
+          height: 22px;
+          border-radius: 6px;
+          border: 1px solid var(--hc-border);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 10.5px;
+          font-weight: 700;
+          font-variant-numeric: tabular-nums;
+        }
+        .gw-rail-btn.active .gw-rail-num {
+          background: var(--hc-accent, #0284c7);
+          border-color: var(--hc-accent, #0284c7);
+          color: #fff;
+        }
+        .gw-rail-btn.done .gw-rail-num {
+          background: color-mix(in srgb, #059669 15%, transparent);
+          border-color: color-mix(in srgb, #059669 38%, transparent);
+          color: #059669;
+        }
+        .gw-rail-line {
+          height: 1px;
+          flex: 1;
+          min-width: 18px;
+          background: var(--hc-border);
+        }
+        .gw-rail-line.done { background: color-mix(in srgb, var(--hc-accent, #0284c7) 45%, transparent); }
+        .gw-stage {
+          display: flex;
+          flex-direction: column;
+          gap: 24px;
+          min-height: 320px;
+        }
+        .gw-head {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          max-width: 680px;
+        }
+        .gw-kicker {
+          margin: 0;
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--hc-accent, #0284c7);
+          font-variant-numeric: tabular-nums;
+        }
+        .gw-title {
           margin: 0;
           font-size: clamp(24px, 3vw, 32px);
           font-weight: 600;
@@ -7281,159 +8140,25 @@ class HomeContextPanel extends HTMLElement {
           line-height: 1.18;
           text-wrap: balance;
         }
-        .start-lead {
-          margin: 0;
-          font-size: 15px;
-          line-height: 1.6;
-          color: var(--secondary-text-color, #64748b);
-        }
-        .start-hero-actions {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: center;
-          gap: 14px 18px;
-        }
-        .start-cta {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          padding: 10px 18px;
-        }
-        .start-text-link {
-          border: 0;
-          background: transparent;
-          color: var(--secondary-text-color, #64748b);
-          font-size: 13.5px;
-          font-weight: 500;
-          cursor: pointer;
-          padding: 6px 2px;
-        }
-        .start-text-link:hover {
-          color: var(--primary-text-color, #0f172a);
-          text-decoration: underline;
-          text-underline-offset: 4px;
-        }
-        .start-section {
-          border-top: 1px solid var(--hc-border);
-          padding-top: 30px;
-          display: flex;
-          flex-direction: column;
-          gap: 18px;
-        }
-        .start-section-plain {
-          display: flex;
-          flex-direction: column;
-          gap: 16px;
-        }
-        .start-section-head {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-        }
-        .start-h2 {
-          margin: 0;
-          font-size: 16px;
-          font-weight: 600;
-          letter-spacing: -0.01em;
-        }
-        .start-sub {
-          margin: 0;
-          font-size: 13.5px;
-          color: var(--secondary-text-color, #64748b);
-        }
-        .start-order-list {
-          border-top: 1px solid var(--hc-border);
-          border-bottom: 1px solid var(--hc-border);
-          display: flex;
-          flex-direction: column;
-        }
-        .start-order-row {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 16px 24px;
-          padding: 16px 0;
-          border-bottom: 1px solid var(--hc-border);
-        }
-        .start-order-row:last-child { border-bottom: 0; }
-        .start-order-left {
-          display: flex;
-          align-items: flex-start;
-          gap: 16px;
-          min-width: 0;
-          flex: 1;
-        }
-        .start-order-num {
-          font-size: 12px;
-          font-weight: 600;
-          font-variant-numeric: tabular-nums;
-          color: var(--secondary-text-color, #64748b);
-          opacity: 0.72;
-          padding-top: 2px;
-          flex-shrink: 0;
-        }
-        .start-order-copy {
-          min-width: 0;
-          display: flex;
-          flex-direction: column;
-          gap: 3px;
-        }
-        .start-order-title {
+        .gw-sub {
           margin: 0;
           font-size: 14px;
-          font-weight: 600;
-        }
-        .start-order-desc {
-          margin: 0;
-          font-size: 12.5px;
-          line-height: 1.5;
+          line-height: 1.55;
           color: var(--secondary-text-color, #64748b);
-          max-width: 58ch;
         }
-        .start-order-right {
-          display: flex;
-          flex-direction: column;
-          align-items: flex-end;
-          gap: 4px;
-          flex-shrink: 0;
-        }
-        .start-order-meta {
-          font-size: 11.5px;
-          color: var(--secondary-text-color, #64748b);
-          font-variant-numeric: tabular-nums;
-          white-space: nowrap;
-        }
-        .start-inline-link {
-          border: 0;
-          background: transparent;
-          color: var(--hc-accent, #0284c7);
-          font-size: 12.5px;
-          font-weight: 600;
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          cursor: pointer;
-          padding: 2px 0;
-          white-space: nowrap;
-        }
-        .start-inline-link:hover { text-decoration: underline; text-underline-offset: 3px; }
-        @media (max-width: 680px) {
-          .start-order-row { flex-direction: column; align-items: stretch; gap: 10px; }
-          .start-order-right { flex-direction: row; align-items: center; justify-content: space-between; padding-left: 30px; }
-        }
-        .start-shortcut-grid {
+        .gw-goal-grid {
           display: grid;
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+          grid-template-columns: repeat(3, minmax(0, 1fr));
           gap: 10px;
         }
-        @media (max-width: 640px) {
-          .start-shortcut-grid { grid-template-columns: 1fr; }
-        }
-        .start-shortcut-card {
+        @media (max-width: 820px) { .gw-goal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 540px) { .gw-goal-grid { grid-template-columns: 1fr; } }
+        .gw-goal-card {
           display: flex;
-          align-items: flex-start;
-          gap: 12px;
-          padding: 14px 16px;
+          flex-direction: column;
+          justify-content: space-between;
+          gap: 14px;
+          padding: 15px 16px;
           border-radius: 12px;
           border: 1px solid var(--hc-border);
           background: transparent;
@@ -7442,43 +8167,112 @@ class HomeContextPanel extends HTMLElement {
           cursor: pointer;
           transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
         }
-        .start-shortcut-card:hover {
-          border-color: color-mix(in srgb, var(--hc-accent, #0284c7) 48%, transparent);
-          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 3%, transparent);
+        .gw-goal-card:hover { border-color: color-mix(in srgb, var(--primary-text-color, #0f172a) 28%, transparent); }
+        .gw-goal-card.active {
+          border-color: var(--hc-accent, #0284c7);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 9%, transparent);
         }
-        .start-shortcut-card:active { transform: scale(0.99); }
-        .start-shortcut-icon {
-          width: 32px;
-          height: 32px;
-          border-radius: 9px;
+        .gw-goal-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .gw-goal-num { font-size: 11px; font-weight: 600; color: var(--secondary-text-color, #64748b); font-variant-numeric: tabular-nums; }
+        .gw-goal-card.active .gw-goal-num { color: var(--hc-accent, #0284c7); }
+        .gw-goal-icon {
+          width: 30px;
+          height: 30px;
+          border-radius: 8px;
+          border: 1px solid var(--hc-border);
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          flex-shrink: 0;
-          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 7%, transparent);
           color: var(--secondary-text-color, #64748b);
-          transition: color 0.16s ease;
         }
-        .start-shortcut-card:hover .start-shortcut-icon { color: var(--hc-accent, #0284c7); }
-        .start-shortcut-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-        .start-shortcut-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-        .start-shortcut-title { font-size: 13.5px; font-weight: 600; }
-        .start-shortcut-arrow { color: var(--secondary-text-color, #64748b); opacity: 0.7; transition: transform 0.16s ease, color 0.16s ease; }
-        .start-shortcut-card:hover .start-shortcut-arrow { color: var(--hc-accent, #0284c7); transform: translateX(2px); opacity: 1; }
-        .start-shortcut-desc { margin: 0; font-size: 12px; line-height: 1.45; color: var(--secondary-text-color, #64748b); }
-        .start-tips {
-          border-top: 1px solid var(--hc-border);
-          padding-top: 22px;
+        .gw-goal-card.active .gw-goal-icon { border-color: var(--hc-accent-border); color: var(--hc-accent, #0284c7); background: var(--hc-accent-soft); }
+        .gw-goal-body { display: flex; flex-direction: column; gap: 3px; }
+        .gw-goal-title { font-size: 13.5px; font-weight: 600; }
+        .gw-goal-desc { font-size: 12px; line-height: 1.45; color: var(--secondary-text-color, #64748b); }
+        .gw-onboard {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px;
+          padding: 16px 18px;
+          border-radius: 12px;
+          border: 1px solid var(--hc-accent-border);
+          background: color-mix(in srgb, var(--hc-accent, #0284c7) 6%, transparent);
+        }
+        .gw-onboard-copy { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 240px; }
+        .gw-onboard-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .gw-progress-track { height: 6px; max-width: 360px; border-radius: 99px; background: var(--hc-border); overflow: hidden; margin-top: 4px; }
+        .gw-progress-fill { height: 100%; background: var(--hc-accent, #0284c7); border-radius: 99px; transition: width 0.25s ease; }
+        .gw-cat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+        @media (max-width: 600px) { .gw-cat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        .gw-q-list { display: flex; flex-direction: column; max-height: 310px; overflow-y: auto; border-top: 1px solid var(--hc-border); }
+        .gw-q-row {
           display: grid;
-          grid-template-columns: repeat(3, minmax(0, 1fr));
-          gap: 18px 24px;
+          grid-template-columns: minmax(160px, 1.1fr) minmax(110px, 0.8fr) minmax(180px, 1.4fr);
+          gap: 8px;
+          align-items: center;
+          padding: 10px 0;
+          border-bottom: 1px solid var(--hc-border);
         }
-        @media (max-width: 680px) {
-          .start-tips { grid-template-columns: 1fr; gap: 14px; }
+        @media (max-width: 700px) { .gw-q-row { grid-template-columns: 1fr; gap: 6px; } }
+        .gw-q-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12.5px; }
+        .gw-q-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .gw-check-list { display: flex; flex-direction: column; max-height: 240px; overflow-y: auto; border-top: 1px solid var(--hc-border); }
+        .gw-check-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 4px; border-bottom: 1px solid var(--hc-border); cursor: pointer; }
+        .gw-note-box {
+          padding: 10px 12px;
+          border-radius: 8px;
+          font-size: 12.5px;
+          line-height: 1.45;
+          background: color-mix(in srgb, var(--primary-text-color, #0f172a) 4%, transparent);
+          border: 1px solid var(--hc-border);
         }
-        .start-tip { display: flex; flex-direction: column; gap: 4px; }
-        .start-tip-title { margin: 0; font-size: 12.5px; font-weight: 600; }
-        .start-tip-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--secondary-text-color, #64748b); }
+        .gw-note-warn { background: color-mix(in srgb, #d97706 9%, transparent); border-color: color-mix(in srgb, #d97706 30%, transparent); }
+        .gw-form-stack { display: flex; flex-direction: column; gap: 12px; }
+        .gw-chip-row { display: flex; flex-wrap: wrap; gap: 7px; }
+        .gw-sug-chip {
+          border: 1px solid var(--hc-border);
+          border-radius: 8px;
+          background: transparent;
+          color: var(--secondary-text-color, #64748b);
+          font-size: 12px;
+          font-weight: 500;
+          padding: 5px 10px;
+          cursor: pointer;
+        }
+        .gw-sug-chip:hover { border-color: var(--hc-accent-border); color: var(--primary-text-color, #0f172a); }
+        .gw-panel {
+          border: 1px solid var(--hc-border);
+          border-radius: 12px;
+          padding: 18px;
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .gw-panel-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+        .gw-ai-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+        .gw-paste-center { align-items: center; text-align: center; padding: 28px 18px; }
+        .gw-disclosure { display: flex; flex-direction: column; align-items: flex-start; }
+        .gw-shortcuts-bar {
+          border-top: 1px solid var(--hc-border);
+          padding-top: 20px;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .gw-foot-link {
+          border: 0;
+          background: transparent;
+          color: var(--primary-text-color, #0f172a);
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+          padding: 2px 0;
+        }
+        .gw-foot-link:hover { color: var(--hc-accent, #0284c7); }
         /* Calm Context Studio & 2D Plattegrond wizard helpers */
         .fp-shell-clean {
           max-width: 1180px;
@@ -8704,9 +9498,419 @@ class HomeContextPanel extends HTMLElement {
     });
 
     if (this._activeTab === "start") {
+      const twoRoundGoals = new Set(["scene", "debug", "dashboard", "custom"]);
+      const isTwoRoundNow = twoRoundGoals.has(this._gwGoal);
+      const maxStep = isTwoRoundNow ? 5 : 4;
+
       this.shadowRoot.querySelectorAll("[data-start-action]").forEach((btn) => {
         btn.addEventListener("click", () => {
           this._handleStartAction(btn.getAttribute("data-start-action"));
+        });
+      });
+      this.shadowRoot.getElementById("gwJumpContextBtn")?.addEventListener("click", () => {
+        this._gwGoal = "descriptions";
+        this._gwContextCat = "all_missing";
+        this._feedbackOnlyMissing = true;
+        this._gwPreparedPrompt = "";
+        this._gwDir = "fwd";
+        this._runTransition(() => {
+          this._gwStep = 2;
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwJumpContextFromWarnBtn")?.addEventListener("click", () => {
+        this._gwGoal = "descriptions";
+        this._gwContextCat = "all_missing";
+        this._feedbackOnlyMissing = true;
+        this._gwPreparedPrompt = "";
+        this._gwDir = "fwd";
+        this._runTransition(() => {
+          this._gwStep = 2;
+          this._render();
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-goal]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const g = btn.getAttribute("data-gw-goal");
+          if (!g) return;
+          this._gwGoal = g;
+          this._gwPreparedPrompt = "";
+          this._gwCopyStatus = null;
+          this._gwPasteText = "";
+          this._gwPasteError = "";
+          this._gwSelectionError = "";
+          this._gwVerifiedMsg = "";
+          const presetMap = { scene: "scene_builder", debug: "debug_issue", dashboard: "dashboard_card_edit", custom: "none" };
+          if (presetMap[g]) this._selectedPreset = presetMap[g];
+          this._render();
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-step]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = Number(btn.getAttribute("data-gw-step"));
+          if (!(next >= 1 && next <= maxStep) || next === this._gwStep) return;
+          this._gwDir = next > this._gwStep ? "fwd" : "back";
+          if (isTwoRoundNow && next === 4 && !this._gwDetailWish.trim() && this._gwWish.trim()) {
+            this._gwDetailWish = this._gwWish.trim();
+          }
+          this._runTransition(() => {
+            this._gwStep = next;
+            this._render();
+          });
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-next]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = Number(btn.getAttribute("data-gw-next"));
+          this._gwDir = "fwd";
+          this._runTransition(() => {
+            this._gwStep = next;
+            this._render();
+          });
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-ctxcat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this._gwContextCat = btn.getAttribute("data-gw-ctxcat") || "all_missing";
+          this._gwPreparedPrompt = "";
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwOnlyMissing")?.addEventListener("change", (e) => {
+        this._feedbackOnlyMissing = e.target.checked;
+        this._gwPreparedPrompt = "";
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwToggleQBtn")?.addEventListener("click", () => {
+        this._gwShowQuestionnaire = !this._gwShowQuestionnaire;
+        this._render();
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-note-area]").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+          const id = inp.getAttribute("data-gw-note-area");
+          this._gwUserNotes[id] = { ...(this._gwUserNotes[id] || {}), area: e.target.value };
+          this._gwPreparedPrompt = "";
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-note-role]").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+          const id = inp.getAttribute("data-gw-note-role");
+          this._gwUserNotes[id] = { ...(this._gwUserNotes[id] || {}), role: e.target.value };
+          this._gwPreparedPrompt = "";
+        });
+      });
+      this.shadowRoot.getElementById("gwFloorSelect")?.addEventListener("change", (e) => {
+        this._activeFloorId = e.target.value;
+        this._gwPreparedPrompt = "";
+        this._render();
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-sug]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const s = btn.getAttribute("data-gw-sug") || "";
+          this._gwWish = this._gwWish.trim() ? `${this._gwWish.trim()}. ${s}` : s;
+          this._gwPreparedPrompt = "";
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwWishInput")?.addEventListener("input", (e) => {
+        this._gwWish = e.target.value;
+        this._gwPreparedPrompt = "";
+      });
+      this.shadowRoot.getElementById("gwUseStudioBtn")?.addEventListener("click", () => {
+        const known = new Set(this._getGwCatalogItems().map((i) => i.id));
+        this._gwSelectionSnapshot = [...this._gwConfirmedIds];
+        this._gwConfirmedIds = [...this._selectedIds].filter((id) => known.has(id));
+        this._gwAiSummary = "Je huidige selectie uit Context Studio is overgenomen.";
+        this._gwAiMissing = [];
+        this._gwAiUnknown = [];
+        if (!this._gwDetailWish.trim() && this._gwWish.trim()) this._gwDetailWish = this._gwWish.trim();
+        this._gwDir = "fwd";
+        this._runTransition(() => {
+          this._gwStep = 4;
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwToStep3Btn")?.addEventListener("click", async () => {
+        await this._prepareGuidedPrompt();
+        this._gwDir = "fwd";
+        this._runTransition(() => {
+          this._gwStep = 3;
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwTogglePromptBtn")?.addEventListener("click", () => {
+        this._gwShowPrompt = !this._gwShowPrompt;
+        this._render();
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-launch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const target = btn.getAttribute("data-gw-launch");
+          const mode = btn.getAttribute("data-gw-mode") || "round1";
+          if (this._gwCopying) return;
+          let prompt = "";
+          let nextStep = 4;
+          if (mode === "round2") {
+            prompt = this._buildGwRound2Prompt();
+            nextStep = 5;
+          } else {
+            if (!this._gwPreparedPrompt) await this._prepareGuidedPrompt();
+            prompt = this._gwPreparedPrompt;
+            nextStep = 4;
+          }
+          if (!prompt) return;
+          this._gwCopying = true;
+          this._gwCopyStatus = null;
+          this._gwPasteError = "";
+          this._gwSelectionError = "";
+          this._gwVerifiedMsg = "";
+          this._render();
+
+          const ok = await this._copyTextGuaranteed(prompt);
+          this._gwCopying = false;
+          if (!ok) {
+            this._gwShowPrompt = true;
+            this._gwCopyStatus = {
+              ok: false,
+              message: "Automatisch kopiëren lukte niet. Open hieronder de prompt en kopieer handmatig.",
+            };
+            this._render();
+            return;
+          }
+
+          const urls = {
+            gemini: { label: "Gemini", url: "https://gemini.google.com/app" },
+            chatgpt: { label: "ChatGPT", url: "https://chatgpt.com/" },
+            claude: { label: "Claude", url: "https://claude.ai/new" },
+          };
+          if (target !== "copy" && urls[target]) {
+            this._openExternalAiUrl(urls[target].url);
+            this._gwCopyStatus = {
+              ok: true,
+              message: `Volledig gekopieerd — ${urls[target].label} geopend in een nieuw tabblad.`,
+              targetLabel: urls[target].label,
+              targetUrl: urls[target].url,
+            };
+          } else {
+            this._gwCopyStatus = { ok: true, message: "Volledige prompt gekopieerd naar je klembord." };
+          }
+          if (isTwoRoundNow && nextStep === 4 && !this._gwDetailWish.trim() && this._gwWish.trim()) {
+            this._gwDetailWish = this._gwWish.trim();
+          }
+          this._gwDir = "fwd";
+          this._runTransition(() => {
+            this._gwStep = nextStep;
+            this._render();
+          });
+        });
+      });
+
+      const applySel = (raw) => {
+        this._gwSelectionError = "";
+        const parsed = this._parseGwSmartSelection(raw);
+        if (!parsed.ok) {
+          this._gwSelectionError = parsed.error || "Kon selectie-JSON niet lezen.";
+          this._render();
+          return;
+        }
+        this._gwSelectionSnapshot = [...this._gwConfirmedIds];
+        this._gwConfirmedIds = parsed.selectedIds;
+        this._selectedIds = new Set(parsed.selectedIds);
+        this._gwAiSummary = parsed.summary;
+        this._gwAiMissing = parsed.missingContext;
+        this._gwAiUnknown = parsed.unknownIds;
+        if (!this._gwDetailWish.trim() && this._gwWish.trim()) this._gwDetailWish = this._gwWish.trim();
+        this._gwVerifiedMsg = `AI heeft ${parsed.selectedIds.length} onderdeel(en) aangevinkt. Pas gerust aan voor ronde 2.`;
+        this._render();
+      };
+
+      this.shadowRoot.getElementById("gwPasteSelBtn")?.addEventListener("click", async () => {
+        this._gwSelectionError = "";
+        this._gwVerifiedMsg = "";
+        const res = await this._readClipboardSafe();
+        if (!res.ok) {
+          this._gwSelectionError = res.error;
+          this._gwShowSelectionManual = true;
+          this._render();
+          return;
+        }
+        this._gwSelectionPasteText = res.text;
+        applySel(res.text);
+      });
+      this.shadowRoot.getElementById("gwToggleSelManualBtn")?.addEventListener("click", () => {
+        this._gwShowSelectionManual = !this._gwShowSelectionManual;
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwSelManualArea")?.addEventListener("input", (e) => {
+        this._gwSelectionPasteText = e.target.value;
+      });
+      this.shadowRoot.getElementById("gwApplySelManualBtn")?.addEventListener("click", () => {
+        applySel(this._gwSelectionPasteText);
+      });
+      this.shadowRoot.getElementById("gwRestoreSelBtn")?.addEventListener("click", () => {
+        if (!this._gwSelectionSnapshot) return;
+        this._gwConfirmedIds = this._gwSelectionSnapshot;
+        this._selectedIds = new Set(this._gwConfirmedIds);
+        this._gwSelectionSnapshot = null;
+        this._gwVerifiedMsg = "Vorige selectie is hersteld.";
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwClearSelBtn")?.addEventListener("click", () => {
+        this._gwSelectionSnapshot = [...this._gwConfirmedIds];
+        this._gwConfirmedIds = [];
+        this._selectedIds = new Set();
+        this._render();
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-toggle-id]").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          const id = cb.getAttribute("data-gw-toggle-id");
+          this._gwSelectionSnapshot = [...this._gwConfirmedIds];
+          this._gwConfirmedIds = this._gwConfirmedIds.filter((x) => x !== id);
+          this._selectedIds = new Set(this._gwConfirmedIds);
+          this._render();
+        });
+      });
+      this.shadowRoot.querySelectorAll("[data-gw-add-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-gw-add-id");
+          if (!id || this._gwConfirmedIds.includes(id)) return;
+          this._gwSelectionSnapshot = [...this._gwConfirmedIds];
+          this._gwConfirmedIds = [...this._gwConfirmedIds, id];
+          this._selectedIds = new Set(this._gwConfirmedIds);
+          this._render();
+        });
+      });
+      this.shadowRoot.getElementById("gwExtraSearchInput")?.addEventListener("input", (e) => {
+        this._gwExtraSearch = e.target.value;
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwDetailWishInput")?.addEventListener("input", (e) => {
+        this._gwDetailWish = e.target.value;
+      });
+
+      this.shadowRoot.getElementById("gwPasteBtn")?.addEventListener("click", async () => {
+        this._gwPasteError = "";
+        this._gwVerifiedMsg = "";
+        const res = await this._readClipboardSafe();
+        if (!res.ok) {
+          this._gwPasteError = res.error;
+          this._gwShowManual = true;
+          this._render();
+          return;
+        }
+        this._gwPasteText = res.text;
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwToggleManualBtn")?.addEventListener("click", () => {
+        this._gwShowManual = !this._gwShowManual;
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwManualPasteArea")?.addEventListener("input", (e) => {
+        this._gwPasteText = e.target.value;
+        this._gwVerifiedMsg = "";
+      });
+      this.shadowRoot.getElementById("gwManualPasteArea")?.addEventListener("change", () => {
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwVerifyApplyBtn")?.addEventListener("click", async () => {
+        this._gwPasteError = "";
+        if (this._gwGoal === "descriptions") {
+          const ext = this._extractCodeBlock(this._gwPasteText);
+          try {
+            const parsed = JSON.parse(ext.content);
+            const entries = {};
+            for (const [k, v] of Object.entries(parsed || {})) {
+              if (typeof v === "string" && v.trim()) entries[k.trim()] = v.trim();
+            }
+            if (Object.keys(entries).length === 0) throw new Error("empty");
+            this._gwDescSnapshot = { ...this._descriptions };
+            await this._hass.callWS({
+              type: "homecontext/save_descriptions",
+              descriptions: entries,
+              merge: true,
+            });
+            this._descriptions = { ...this._descriptions, ...entries };
+            this._gwVerifiedMsg = `Toegepast en geverifieerd: ${Object.keys(entries).length} beschrijving(en) opgeslagen in je huiscontext.`;
+            this._rebuildOutput();
+          } catch {
+            this._gwPasteError = "Kon de beschrijvingen niet toepassen. Controleer het JSON-blok.";
+          }
+          this._render();
+          return;
+        }
+        if (this._gwGoal === "floorplan") {
+          const floor =
+            this._floorplans.find((f) => f.id === this._activeFloorId) || this._floorplans[0];
+          if (!floor) return;
+          const res = this._parseFloorplanLayoutJson(this._gwPasteText, floor);
+          if (!res.ok) {
+            this._gwPasteError = res.error || "Ongeldige plattegrond-JSON.";
+            this._render();
+            return;
+          }
+          this._gwFloorSnapshot = JSON.parse(JSON.stringify(this._floorplans));
+          floor.width_m = res.floorWidthM;
+          floor.depth_m = res.floorDepthM;
+          if (res.frontEdge) floor.front_edge = res.frontEdge;
+          floor.rooms = res.rooms;
+          if (res.openings.length > 0) floor.openings = res.openings;
+          if (res.hasDevicesField) floor.devices = res.devices;
+          if (res.hasFurnitureField) floor.furniture = res.furniture;
+          this._markFpDirty();
+          await this._saveFloorplans({ silent: true });
+          this._gwVerifiedMsg = `Toegepast en geverifieerd: ${floor.rooms.length} kamers op ${floor.name}.`;
+          this._render();
+          return;
+        }
+        this._gwVerifiedMsg = "Codeblok gecontroleerd en klaar om in Home Assistant te plakken.";
+        this._render();
+      });
+      this.shadowRoot.getElementById("gwRestoreBtn")?.addEventListener("click", async () => {
+        if (this._gwGoal === "descriptions" && this._gwDescSnapshot) {
+          await this._hass.callWS({
+            type: "homecontext/save_descriptions",
+            descriptions: this._gwDescSnapshot,
+            merge: false,
+          });
+          this._descriptions = { ...this._gwDescSnapshot };
+          this._gwDescSnapshot = null;
+          this._gwVerifiedMsg = "Vorige huiscontext is hersteld.";
+          this._rebuildOutput();
+          this._render();
+        } else if (this._gwGoal === "floorplan" && this._gwFloorSnapshot) {
+          this._floorplans = this._gwFloorSnapshot;
+          this._gwFloorSnapshot = null;
+          await this._saveFloorplans({ silent: true });
+          this._gwVerifiedMsg = "Vorige plattegrond is hersteld.";
+          this._render();
+        }
+      });
+      this.shadowRoot.getElementById("gwCopyCodeBtn")?.addEventListener("click", async () => {
+        const ext = this._extractCodeBlock(this._gwPasteText);
+        if (await this._copyTextGuaranteed(ext.content)) {
+          this._gwCodeCopied = true;
+          this._render();
+          setTimeout(() => {
+            this._gwCodeCopied = false;
+            this._render();
+          }, 1800);
+        }
+      });
+      this.shadowRoot.getElementById("gwResetBtn")?.addEventListener("click", () => {
+        this._gwPasteText = "";
+        this._gwPasteError = "";
+        this._gwSelectionError = "";
+        this._gwVerifiedMsg = "";
+        this._gwCopyStatus = null;
+        this._gwWish = "";
+        this._gwDetailWish = "";
+        this._gwPreparedPrompt = "";
+        this._gwAiSummary = "";
+        this._gwAiMissing = [];
+        this._gwAiUnknown = [];
+        this._gwDir = "back";
+        this._runTransition(() => {
+          this._gwStep = 1;
+          this._render();
         });
       });
     } else if (this._activeTab === "studio") {
@@ -9049,6 +10253,36 @@ class HomeContextPanel extends HTMLElement {
       this.shadowRoot.getElementById("copyFeedbackPromptBtn")?.addEventListener("click", () =>
         this._copyText(this._feedbackExportPrompt, "_feedbackExportCopied")
       );
+      this.shadowRoot.querySelectorAll("[data-fb-launch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const t = btn.getAttribute("data-fb-launch");
+          const ok = await this._copyTextGuaranteed(this._feedbackExportPrompt);
+          if (!ok) return;
+          this._feedbackExportCopied = true;
+          const map = {
+            gemini: "https://gemini.google.com/app",
+            chatgpt: "https://chatgpt.com/",
+            claude: "https://claude.ai/new",
+          };
+          if (map[t]) this._openExternalAiUrl(map[t]);
+          this._render();
+          setTimeout(() => {
+            this._feedbackExportCopied = false;
+            this._render();
+          }, 1800);
+        });
+      });
+      this.shadowRoot.getElementById("pasteFeedbackClipboardBtn")?.addEventListener("click", async () => {
+        const res = await this._readClipboardSafe();
+        if (res.ok) {
+          this._feedbackJsonInput = res.text;
+          this._feedbackParseResult = null;
+          this._render();
+        } else {
+          this._feedbackParseResult = { ok: false, error: res.error, entries: {}, unknownIds: [] };
+          this._render();
+        }
+      });
 
       this.shadowRoot.getElementById("feedbackJsonInput")?.addEventListener("input", (e) => {
         this._feedbackJsonInput = e.target.value;
